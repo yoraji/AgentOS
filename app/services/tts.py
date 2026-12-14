@@ -1,0 +1,208 @@
+import math
+import shutil
+import subprocess
+import wave
+from array import array
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+import imageio_ffmpeg
+
+from app.config import Settings, get_settings
+from app.schemas import Storyboard
+
+SAMPLE_RATE = 24000
+SCENE_PAUSE_SECONDS = 0.45
+
+
+@dataclass
+class TTSResult:
+    audio_path: Path
+    provider: str
+    scene_durations: list[float]
+    scene_audio_paths: list[Path] = field(default_factory=list)
+    reused_scenes: list[int] = field(default_factory=list)
+
+
+class TTSService:
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self.ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+
+    async def synthesize_storyboard(
+        self,
+        storyboard: Storyboard,
+        work_dir: Path,
+        reuse: dict[int, Path] | None = None,
+    ) -> TTSResult:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if self.settings.elevenlabs_api_key and self.settings.elevenlabs_voice_id:
+            return await self._synthesize_elevenlabs(storyboard, work_dir, reuse)
+        if self.settings.openai_api_key:
+            return await self._synthesize_openai(storyboard, work_dir, reuse)
+        return self._synthesize_offline(storyboard, work_dir, reuse)
+
+    async def _synthesize_elevenlabs(
+        self,
+        storyboard: Storyboard,
+        work_dir: Path,
+        reuse: dict[int, Path] | None = None,
+    ) -> TTSResult:
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{self.settings.elevenlabs_voice_id}"
+        headers = {"xi-api-key": self.settings.elevenlabs_api_key or "", "Accept": "audio/mpeg"}
+        scene_wavs: list[Path] = []
+        reused: list[int] = []
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for idx, scene in enumerate(storyboard.scenes):
+                dst = work_dir / f"scene_{idx}.wav"
+                if self._try_reuse(reuse, idx, dst):
+                    scene_wavs.append(dst)
+                    reused.append(idx)
+                    continue
+                payload = {
+                    "text": scene.narration,
+                    "model_id": "eleven_multilingual_v2",
+                    "voice_settings": {"stability": 0.75, "similarity_boost": 0.85, "speed": 0.95},
+                }
+                response = await client.post(url, json=payload, headers=headers)
+                response.raise_for_status()
+                raw_path = work_dir / f"scene_{idx}_raw.mp3"
+                raw_path.write_bytes(response.content)
+                scene_wavs.append(self._normalize_to_wav(raw_path, dst))
+        return self._assemble_scenes(scene_wavs, work_dir / "voiceover.wav", "elevenlabs", reused)
+
+    async def _synthesize_openai(
+        self,
+        storyboard: Storyboard,
+        work_dir: Path,
+        reuse: dict[int, Path] | None = None,
+    ) -> TTSResult:
+        url = f"{self.settings.openai_base_url}/audio/speech"
+        headers = {"Authorization": f"Bearer {self.settings.openai_api_key}"}
+        scene_wavs: list[Path] = []
+        reused: list[int] = []
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for idx, scene in enumerate(storyboard.scenes):
+                dst = work_dir / f"scene_{idx}.wav"
+                if self._try_reuse(reuse, idx, dst):
+                    scene_wavs.append(dst)
+                    reused.append(idx)
+                    continue
+                payload = {
+                    "model": "tts-1",
+                    "voice": self.settings.openai_tts_voice,
+                    "input": scene.narration,
+                    "response_format": "wav",
+                    "speed": 0.95,
+                }
+                response = await client.post(url, json=payload, headers=headers)
+                response.raise_for_status()
+                raw_path = work_dir / f"scene_{idx}_raw.wav"
+                raw_path.write_bytes(response.content)
+                scene_wavs.append(self._normalize_to_wav(raw_path, dst))
+        return self._assemble_scenes(scene_wavs, work_dir / "voiceover.wav", "openai", reused)
+
+    @staticmethod
+    def _try_reuse(reuse: dict[int, Path] | None, idx: int, dst: Path) -> bool:
+        cached = reuse.get(idx) if reuse else None
+        if cached and cached.exists():
+            if cached.resolve() != dst.resolve():
+                shutil.copy2(cached, dst)
+            return True
+        return False
+
+    def _normalize_to_wav(self, src: Path, dst: Path) -> Path:
+        subprocess.run(
+            [
+                self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src),
+                "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+                "-ar", str(SAMPLE_RATE), "-ac", "1", "-acodec", "pcm_s16le", str(dst),
+            ],
+            check=True,
+        )
+        return dst
+
+    def _assemble_scenes(
+        self,
+        scene_wavs: list[Path],
+        out_path: Path,
+        provider: str,
+        reused: list[int] | None = None,
+    ) -> TTSResult:
+        pause_frames = int(SAMPLE_RATE * SCENE_PAUSE_SECONDS)
+        silence = array("h", [0] * pause_frames).tobytes()
+        scene_durations: list[float] = []
+
+        with wave.open(str(out_path), "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(SAMPLE_RATE)
+            for wav_path in scene_wavs:
+                with wave.open(str(wav_path), "rb") as reader:
+                    frames = reader.readframes(reader.getnframes())
+                    duration = reader.getnframes() / float(SAMPLE_RATE)
+                writer.writeframes(frames)
+                writer.writeframes(silence)
+                scene_durations.append(round(duration + SCENE_PAUSE_SECONDS, 3))
+
+        return TTSResult(
+            audio_path=out_path,
+            provider=provider,
+            scene_durations=scene_durations,
+            scene_audio_paths=list(scene_wavs),
+            reused_scenes=list(reused or []),
+        )
+
+    def _synthesize_offline(
+        self,
+        storyboard: Storyboard,
+        work_dir: Path,
+        reuse: dict[int, Path] | None = None,
+    ) -> TTSResult:
+        out_path = work_dir / "voiceover.wav"
+        scene_durations: list[float] = []
+        scene_paths: list[Path] = []
+        reused: list[int] = []
+
+        for idx, scene in enumerate(storyboard.scenes):
+            dst = work_dir / f"scene_{idx}.wav"
+            if self._try_reuse(reuse, idx, dst):
+                with wave.open(str(dst), "rb") as reader:
+                    scene_durations.append(round(reader.getnframes() / float(SAMPLE_RATE), 3))
+                scene_paths.append(dst)
+                reused.append(idx)
+                continue
+
+            duration = scene.duration_seconds
+            scene_durations.append(duration)
+            count = int(duration * SAMPLE_RATE)
+            attack = int(0.4 * SAMPLE_RATE)
+            release = int(0.5 * SAMPLE_RATE)
+            samples = array("h")
+            for i in range(count):
+                t = i / SAMPLE_RATE
+                envelope = 1.0
+                if i < attack:
+                    envelope = i / attack
+                elif i > count - release:
+                    envelope = max(0.0, (count - i) / release)
+                pad = (
+                    0.07 * math.sin(2 * math.pi * 55.0 * t)
+                    + 0.035 * math.sin(2 * math.pi * 110.0 * t)
+                    + 0.02 * math.sin(2 * math.pi * 164.81 * t)
+                )
+                bell = 0.0
+                if t < 0.8:
+                    bell = 0.06 * math.exp(-4.0 * t) * math.sin(2 * math.pi * 220.0 * t)
+                sample = int(max(-1.0, min(1.0, (pad + bell) * envelope)) * 32767)
+                samples.append(sample)
+            with wave.open(str(dst), "wb") as writer:
+                writer.setnchannels(1)
+                writer.setsampwidth(2)
+                writer.setframerate(SAMPLE_RATE)
+                writer.writeframes(samples.tobytes())
+            scene_paths.append(dst)
+
+        return self._assemble_scenes(scene_paths, out_path, "offline_ambient", reused)

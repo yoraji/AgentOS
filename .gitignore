@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+output/*
+!output/.gitkeep
+assets/character/*.png
+!assets/character/.gitkeep

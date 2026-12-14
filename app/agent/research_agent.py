@@ -1,0 +1,798 @@
+import asyncio
+import re
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, Field
+
+from app.agent.evidence_graph import EvidenceGraph
+from app.agent.react import ReActEngine, ReActState, ToolRegistry
+from app.agent.react.state import ReActDecision
+from app.agent.reference_sources import (
+    build_reference_brief,
+    extract_reference_claims,
+    is_arxiv_task,
+    match_evergreen,
+    query_openalex,
+)
+from app.config import Settings, get_settings
+from app.schemas import ResearchBrief, ResearchSource, ResearchResponse, VerifiedClaim
+
+ARXIV_API = "https://export.arxiv.org/api/query"
+ATOM_NS = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+
+STOPWORDS = {
+    "find", "latest", "recent", "interesting", "ai", "research", "developments", "development",
+    "papers", "paper", "about", "the", "a", "an", "and", "or", "of", "in", "on", "for", "to",
+    "three", "two", "one", "some", "new", "news", "trends", "trend", "discovery", "discovery",
+}
+
+
+class ArxivSearchArgs(BaseModel):
+    query: str = Field(min_length=2, max_length=160)
+    max_results: int = Field(default=4, ge=1, le=6)
+
+
+class FetchPaperArgs(BaseModel):
+    arxiv_id: str = Field(pattern=r"^\d{4}\.\d{4,5}(v\d+)?$")
+
+
+class ExtractClaimsArgs(BaseModel):
+    arxiv_id: str = Field(pattern=r"^\d{4}\.\d{4,5}(v\d+)?$")
+
+
+class AssessRelevanceArgs(BaseModel):
+    arxiv_id: str | None = Field(default=None, pattern=r"^\d{4}\.\d{4,5}(v\d+)?$")
+    reference_id: str | None = Field(default=None, min_length=3, max_length=80)
+    focus: str = Field(default="practical impact for students and young professionals", max_length=160)
+
+
+class SearchReferencesArgs(BaseModel):
+    query: str = Field(min_length=2, max_length=160)
+    max_results: int = Field(default=4, ge=1, le=6)
+
+
+class FetchReferenceArgs(BaseModel):
+    reference_id: str = Field(min_length=3, max_length=80)
+
+
+class ExtractReferenceClaimsArgs(BaseModel):
+    reference_id: str = Field(min_length=3, max_length=80)
+
+
+def _clean(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z])", _clean(text))
+    return [p.strip() for p in parts if len(p.strip()) > 25]
+
+
+async def _query_arxiv(search_query: str | None, id_list: str | None, max_results: int) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"max_results": max_results}
+    if id_list:
+        params["id_list"] = id_list
+    else:
+        params["search_query"] = search_query
+        params["sortBy"] = "submittedDate"
+        params["sortOrder"] = "descending"
+
+    headers = {"User-Agent": "AgentOs-ResearchAgent/1.0 (educational content research)"}
+    response: httpx.Response | None = None
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        for attempt in range(2):
+            try:
+                response = await client.get(ARXIV_API, params=params, headers=headers)
+                response.raise_for_status()
+                break
+            except (httpx.TransportError, httpx.TimeoutException):
+                if attempt == 1:
+                    raise
+                await asyncio.sleep(2.5)
+    if response is None:
+        raise RuntimeError("arXiv request did not complete")
+
+    root = ET.fromstring(response.text)
+    papers: list[dict[str, Any]] = []
+    for entry in root.findall("a:entry", ATOM_NS):
+        raw_id = entry.findtext("a:id", default="", namespaces=ATOM_NS)
+        arxiv_id = raw_id.rstrip("/").split("/")[-1]
+        pdf_url = ""
+        for link in entry.findall("a:link", ATOM_NS):
+            if link.attrib.get("title") == "pdf":
+                pdf_url = link.attrib.get("href", "")
+        papers.append(
+            {
+                "arxiv_id": arxiv_id,
+                "url": raw_id.replace("http://", "https://"),
+                "pdf_url": pdf_url,
+                "title": _clean(entry.findtext("a:title", default="", namespaces=ATOM_NS)),
+                "abstract": _clean(entry.findtext("a:summary", default="", namespaces=ATOM_NS)),
+                "published": entry.findtext("a:published", default="", namespaces=ATOM_NS)[:10],
+                "authors": [
+                    _clean(a.findtext("a:name", default="", namespaces=ATOM_NS))
+                    for a in entry.findall("a:author", ATOM_NS)
+                ][:4],
+                "categories": [c.attrib.get("term", "") for c in entry.findall("a:category", ATOM_NS)][:4],
+            }
+        )
+    return papers
+
+
+async def search_arxiv(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
+    raw_query = args["query"]
+    keywords = [
+        w for w in re.findall(r"[a-zA-Z][a-zA-Z0-9-]{2,}", raw_query.lower())
+        if w not in STOPWORDS
+    ][:3]
+    if any(tok in raw_query for tok in ("cat:", "ti:", "abs:", "all:")):
+        search_query = raw_query.replace("+", " ")
+    elif keywords:
+        search_query = "cat:cs.AI AND " + " AND ".join(f"all:{kw}" for kw in keywords)
+    else:
+        search_query = "cat:cs.AI AND (all:agent OR all:reasoning OR all:multimodal)"
+
+    papers = await _query_arxiv(search_query, None, args["max_results"])
+    if not papers and keywords:
+        await asyncio.sleep(1.5)
+        papers = await _query_arxiv(f"cat:cs.AI AND all:{keywords[0]}", None, args["max_results"])
+    if not papers:
+        await asyncio.sleep(1.5)
+        papers = await _query_arxiv("cat:cs.AI AND (all:agent OR all:reasoning)", None, args["max_results"])
+
+    state.artifacts["papers"] = papers
+    state.artifacts["search_query"] = search_query
+    lines = [f"Found {len(papers)} recent arXiv papers (query: {search_query}):"]
+    for p in papers:
+        lines.append(f"- [{p['arxiv_id']}] {p['title']} ({p['published']})")
+    return {"summary": "\n".join(lines), "count": len(papers), "papers": papers}
+
+
+async def fetch_paper(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
+    arxiv_id = args["arxiv_id"]
+    papers = await _query_arxiv(None, arxiv_id, 1)
+    if not papers:
+        raise ValueError(f"No arXiv record found for {arxiv_id}")
+    paper = papers[0]
+    state.artifacts.setdefault("fetched", {})[arxiv_id] = paper
+    return {
+        "summary": (
+            f"Verified {paper['url']}\nTitle: {paper['title']}\n"
+            f"Authors: {', '.join(paper['authors'])}\nPublished: {paper['published']}\n"
+            f"Categories: {', '.join(paper['categories'])}\nAbstract: {paper['abstract'][:900]}"
+        ),
+        "paper": paper,
+    }
+
+
+def _extract_from_abstract(paper: dict[str, Any]) -> dict[str, Any]:
+    sentences = [s for s in _split_sentences(paper["abstract"]) if len(s) <= 380]
+    contribution_markers = (
+        "we introduce", "we propose", "we present", "we show", "we demonstrate", "we develop",
+        "we instantiate", "we evaluate", "we find", "our benchmark", "our method", "our model",
+        "our results", "achieves", "outperforms", "enables", "division of labor", "case study",
+    )
+    limitation_markers = (
+        "however", "limitation", "degradation", "fails", "failure", "challenge", "exposing",
+        "bottleneck", "lack", "shallow", "struggle", "preventing", "need for",
+    )
+
+    claims: list[dict[str, str]] = []
+    limitations: list[str] = []
+    for sentence in sentences:
+        low = sentence.lower()
+        is_contribution = any(m in low for m in contribution_markers)
+        if is_contribution and len(claims) < 3:
+            claims.append(
+                {
+                    "claim": sentence,
+                    "source_url": paper["url"],
+                    "evidence": sentence,
+                    "kind": "capability",
+                }
+            )
+        elif any(m in low for m in limitation_markers) and len(limitations) < 3:
+            limitations.append(sentence)
+
+    if not claims and sentences:
+        claims.append(
+            {
+                "claim": sentences[0],
+                "source_url": paper["url"],
+                "evidence": sentences[0],
+                "kind": "finding",
+            }
+        )
+    if not claims:
+        raise ValueError(f"Could not extract a verifiable claim from {paper['arxiv_id']}")
+    return {"claims": claims, "limitations": limitations}
+
+
+async def extract_claims(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
+    arxiv_id = args["arxiv_id"]
+    paper = state.artifacts.get("fetched", {}).get(arxiv_id)
+    if not paper:
+        cached = next((p for p in state.artifacts.get("papers", []) if p["arxiv_id"] == arxiv_id), None)
+        if cached is None:
+            raise ValueError(f"Paper {arxiv_id} must be fetched before extracting claims")
+        paper = cached
+
+    extracted = _extract_from_abstract(paper)
+    claims = extracted["claims"]
+    limitations = extracted["limitations"]
+    state.artifacts.setdefault("claims", {})[arxiv_id] = extracted
+    return {
+        "summary": "Supported claims:\n- " + "\n- ".join(c["claim"] for c in claims)
+        + ("\nLimitations:\n- " + "\n- ".join(limitations) if limitations else ""),
+        "claims": claims,
+        "limitations": limitations,
+    }
+
+
+async def search_references(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
+    evergreen = match_evergreen(state.task)
+    query = evergreen["query"] if evergreen and evergreen.get("query") else args["query"]
+    refs: list[dict[str, Any]] = []
+    if evergreen and evergreen.get("doi"):
+        refs = await query_openalex(None, None, 1, doi=evergreen["doi"])
+        for pinned in refs:
+            pinned["is_canonical"] = True
+    related = await query_openalex(query, None, args["max_results"])
+    seen = {r["reference_id"] for r in refs}
+    refs.extend(r for r in related if r["reference_id"] not in seen)
+    refs = refs[: args["max_results"]]
+    if not refs and query != args["query"]:
+        await asyncio.sleep(0.4)
+        refs = await query_openalex(args["query"], None, args["max_results"])
+    if not refs:
+        simpler = " ".join(re.findall(r"[a-zA-Z]{4,}", args["query"])[:2])
+        if simpler:
+            await asyncio.sleep(0.4)
+            refs = await query_openalex(simpler, None, args["max_results"])
+    state.artifacts["references"] = refs
+    state.artifacts["reference_query"] = query
+    if not refs:
+        return {"summary": f"No OpenAlex references with abstracts found for '{query}'.", "count": 0, "references": []}
+    lines = [f"Found {len(refs)} peer-reviewed references (query: {query}):"]
+    for r in refs:
+        lines.append(f"- [{r['reference_id']}] {r['title']} ({r['published']}, cited {r['cited_by_count']}x)")
+    return {"summary": "\n".join(lines), "count": len(refs), "references": refs}
+
+
+async def fetch_reference(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
+    ref_id = args["reference_id"]
+    cached = next(
+        (r for r in state.artifacts.get("references", []) if r["reference_id"] == ref_id),
+        None,
+    )
+    refs = await query_openalex(None, ref_id, 1)
+    if not refs:
+        if cached is not None:
+            refs = [cached]
+        else:
+            raise ValueError(f"No OpenAlex record found for {ref_id}")
+    ref = refs[0]
+    state.artifacts.setdefault("fetched_refs", {})[ref_id] = ref
+    return {
+        "summary": (
+            f"Verified {ref['url']}\nTitle: {ref['title']}\n"
+            f"Venue: {ref['venue']}\nPublished: {ref['published']}\n"
+            f"Authors: {', '.join(ref['authors'])}\nAbstract: {ref['abstract'][:900]}"
+        ),
+        "reference": ref,
+    }
+
+
+async def extract_reference_claims_tool(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
+    ref_id = args["reference_id"]
+    ref = state.artifacts.get("fetched_refs", {}).get(ref_id)
+    if not ref:
+        cached = next(
+            (r for r in state.artifacts.get("references", []) if r["reference_id"] == ref_id),
+            None,
+        )
+        if cached is None:
+            raise ValueError(f"Reference {ref_id} must be fetched before extracting claims")
+        ref = cached
+    extracted = extract_reference_claims(ref["abstract"], ref["url"])
+    state.artifacts.setdefault("ref_claims", {})[ref_id] = extracted
+    return {
+        "summary": "Supported findings:\n- " + "\n- ".join(c["claim"] for c in extracted["claims"])
+        + ("\nLimitations:\n- " + "\n- ".join(extracted["limitations"]) if extracted["limitations"] else ""),
+        "claims": extracted["claims"],
+        "limitations": extracted["limitations"],
+    }
+
+
+async def assess_relevance(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
+    arxiv_id = args.get("arxiv_id")
+    ref_id = args.get("reference_id")
+    paper = None
+    if arxiv_id:
+        paper = state.artifacts.get("fetched", {}).get(arxiv_id)
+    elif ref_id:
+        paper = state.artifacts.get("fetched_refs", {}).get(ref_id)
+    else:
+        raise ValueError("Either arxiv_id or reference_id is required")
+    if not paper:
+        raise ValueError(f"Source {arxiv_id or ref_id} must be fetched before assessing relevance")
+
+    text = f"{paper['title']} {paper['abstract']}".lower()
+    high_signal = {
+        "agent": 0.16, "multimodal": 0.12, "coding": 0.12, "software": 0.10, "search": 0.10,
+        "reasoning": 0.10, "benchmark": 0.08, "productivity": 0.08, "education": 0.10,
+        "tool": 0.10, "memory": 0.08, "hallucination": 0.10, "reliability": 0.08,
+    }
+    score = 0.55 + sum(v for k, v in high_signal.items() if k in text)
+    try:
+        published = datetime.fromisoformat(paper["published"]).replace(tzinfo=timezone.utc)
+        age_days = (datetime.now(timezone.utc) - published).days
+        if age_days <= 14:
+            score += 0.12
+        elif age_days <= 45:
+            score += 0.06
+    except ValueError:
+        age_days = 999
+
+    if ref_id:
+        high_signal_ref = {
+            "habit": 0.12, "motivation": 0.12, "procrastinat": 0.12, "attention": 0.10,
+            "memory": 0.10, "brain": 0.10, "sleep": 0.10, "learning": 0.10, "self-control": 0.10,
+            "space": 0.10, "quantum": 0.10, "ocean": 0.10, "review": 0.06, "meta-analysis": 0.10,
+        }
+        score = 0.58 + sum(v for k, v in high_signal_ref.items() if k in text)
+        if int(paper.get("cited_by_count", 0)) >= 100:
+            score += 0.08
+    score = round(min(0.98, max(0.40, score)), 2)
+    if ref_id:
+        if any(k in text for k in ("habit", "procrastinat", "motivation", "attention", "self-control", "goal")):
+            domain = "everyday motivation, habits, and self-discipline"
+        elif any(k in text for k in ("brain", "memory", "sleep", "learning", "neuro")):
+            domain = "how the brain learns, remembers, and adapts"
+        else:
+            domain = "fascinating science that reshapes how we see reality"
+    elif any(k in text for k in ("coding", "code", "software", "programming", "vllm")):
+        domain = "AI coding assistants and software verification"
+    elif any(k in text for k in ("multimodal", "image", "vision")):
+        domain = "multimodal AI agents that reason over images"
+    elif "agent" in text:
+        domain = "autonomous AI agents and tool use"
+    else:
+        domain = "large language model capabilities and limits"
+
+    relevance = {
+        "score": score,
+        "audience_relevance": (
+            f"Relevant to students and young professionals curious about {domain} "
+            f"({', '.join(paper['categories'][:2]) or paper.get('venue', 'research')}), published {paper['published']}."
+        ),
+    }
+    state.artifacts.setdefault("relevance", {})[arxiv_id or ref_id] = relevance
+    return {"summary": f"Audience relevance {score}/1.00 — {relevance['audience_relevance']}", **relevance}
+
+
+class ResearchOfflinePolicy:
+    def __init__(self, max_iterations: int = 8) -> None:
+        self.max_iterations = max_iterations
+
+    def decide(self, state: ReActState) -> ReActDecision:
+        if not is_arxiv_task(state.task):
+            return self._decide_reference(state)
+        papers = state.artifacts.get("papers")
+        if papers is None:
+            failed_searches = [
+                s for s in state.steps if s.action == "search_arxiv" and s.status == "error"
+            ]
+            if failed_searches:
+                return ReActDecision(
+                    thought="The broad search hit a network error; I will retry once with a simpler category query.",
+                    action="search_arxiv",
+                    arguments={"query": "cat:cs.AI AND all:agent", "max_results": 4},
+                )
+            return ReActDecision(
+                thought="I need to discover recent AI papers before I can verify any claims.",
+                action="search_arxiv",
+                arguments={"query": state.task, "max_results": 4},
+            )
+        if not papers:
+            return ReActDecision(
+                thought="The search returned no usable papers, so I must broaden the query.",
+                action="search_arxiv",
+                arguments={"query": "recent AI agent reasoning", "max_results": 5},
+            )
+
+        fetched = state.artifacts.setdefault("fetched", {})
+        claims_map = state.artifacts.setdefault("claims", {})
+        relevance_map = state.artifacts.setdefault("relevance", {})
+
+        verified_papers = [p for p in papers if p["arxiv_id"] in claims_map]
+        primary = max(
+            verified_papers or papers,
+            key=lambda p: self._paper_rank(p, fetched, claims_map, prefer_verified=True),
+        )
+        pid = primary["arxiv_id"]
+
+        if pid not in fetched:
+            return ReActDecision(
+                thought=f"Paper {pid} ('{primary['title'][:70]}') looks most relevant; I need to verify its full abstract.",
+                action="fetch_paper",
+                arguments={"arxiv_id": pid},
+            )
+        if pid not in claims_map:
+            return ReActDecision(
+                thought="The paper is verified; now I will extract only claims directly supported by its abstract.",
+                action="extract_claims",
+                arguments={"arxiv_id": pid},
+            )
+        if pid not in relevance_map:
+            return ReActDecision(
+                thought="Claims are extracted; next I will score relevance for students and young professionals.",
+                action="assess_relevance",
+                arguments={"arxiv_id": pid},
+            )
+
+        in_progress_second = [p for p in papers if p["arxiv_id"] in fetched and p["arxiv_id"] not in claims_map]
+        unverified = [p for p in papers if p["arxiv_id"] not in claims_map]
+        if in_progress_second:
+            spid = in_progress_second[0]["arxiv_id"]
+            return ReActDecision(
+                thought="Second paper metadata is fetched; I must extract its claims before finishing.",
+                action="extract_claims",
+                arguments={"arxiv_id": spid},
+            )
+        if unverified and state.iterations + 3 <= self.max_iterations:
+            second = max(unverified, key=lambda p: self._paper_rank(p, fetched, claims_map, prefer_verified=False))
+            spid = second["arxiv_id"]
+            if self._paper_rank(second, fetched, claims_map, prefer_verified=False) >= 2.5:
+                return ReActDecision(
+                    thought=f"I have budget for a second source to cross-check claims; fetching {spid} ('{second['title'][:60]}').",
+                    action="fetch_paper",
+                    arguments={"arxiv_id": spid},
+                )
+
+        brief = build_brief_from_state(state, pid)
+        return ReActDecision(
+            thought=f"I have {len(claims_map)} verified source(s) with abstract-supported claims in the Evidence Graph. Task complete.",
+            final=brief.model_dump(),
+        )
+
+    def _decide_reference(self, state: ReActState) -> ReActDecision:
+        refs = state.artifacts.get("references")
+        if refs is None:
+            failed = [s for s in state.steps if s.action == "search_references" and s.status == "error"]
+            evergreen = match_evergreen(state.task)
+            query = (evergreen or {}).get("query") or " ".join(
+                w for w in re.findall(r"[a-zA-Z]{4,}", state.task.lower()) if w not in STOPWORDS
+            )[:120]
+            if failed and evergreen:
+                query = evergreen["query"]
+            return ReActDecision(
+                thought="This topic needs established scholarly evidence rather than an AI preprint; searching peer-reviewed references.",
+                action="search_references",
+                arguments={"query": query or "human behavior psychology", "max_results": 4},
+            )
+        if not refs:
+            return ReActDecision(
+                thought="No references with abstracts were found; broadening to the two core concept terms.",
+                action="search_references",
+                arguments={"query": " ".join(re.findall(r"[a-zA-Z]{4,}", state.task.lower())[:2]), "max_results": 5},
+            )
+
+        fetched = state.artifacts.setdefault("fetched_refs", {})
+        claims_map = state.artifacts.setdefault("ref_claims", {})
+        relevance_map = state.artifacts.setdefault("relevance", {})
+
+        verified = [r for r in refs if r["reference_id"] in claims_map]
+        primary = max(
+            verified or refs,
+            key=lambda r: self._paper_rank(r, fetched, claims_map, prefer_verified=True),
+        )
+        rid = primary["reference_id"]
+
+        if rid not in fetched:
+            return ReActDecision(
+                thought=f"Reference {rid} ('{primary['title'][:65]}') looks strongest; verifying its canonical abstract.",
+                action="fetch_reference",
+                arguments={"reference_id": rid},
+            )
+        if rid not in claims_map:
+            return ReActDecision(
+                thought="The reference is verified; now extracting only findings and limitations stated in its abstract.",
+                action="extract_reference_claims",
+                arguments={"reference_id": rid},
+            )
+        if rid not in relevance_map:
+            return ReActDecision(
+                thought="Findings are extracted; next I will assess relevance for a general TikTok audience.",
+                action="assess_relevance",
+                arguments={"reference_id": rid},
+            )
+
+        in_progress = [r for r in refs if r["reference_id"] in fetched and r["reference_id"] not in claims_map]
+        unverified = [r for r in refs if r["reference_id"] not in claims_map]
+        if in_progress:
+            return ReActDecision(
+                thought="Second reference is fetched; extracting its claims to cross-check the first.",
+                action="extract_reference_claims",
+                arguments={"reference_id": in_progress[0]["reference_id"]},
+            )
+        if unverified and state.iterations + 3 <= self.max_iterations:
+            second = max(unverified, key=lambda r: self._paper_rank(r, fetched, claims_map, prefer_verified=False))
+            if self._paper_rank(second, fetched, claims_map, prefer_verified=False) >= 3.0:
+                return ReActDecision(
+                    thought=f"Budget allows cross-checking a second independent reference ({second['reference_id']}).",
+                    action="fetch_reference",
+                    arguments={"reference_id": second["reference_id"]},
+                )
+
+        brief = build_reference_brief(state.task, state, rid)
+        return ReActDecision(
+            thought=f"I have {len(claims_map)} verified reference(s) with verbatim findings in the Evidence Graph. Task complete.",
+            final=brief.model_dump(),
+        )
+
+    @staticmethod
+    def _paper_rank(paper: dict[str, Any], fetched: dict, claims_map: dict, prefer_verified: bool) -> float:
+        pid = paper.get("arxiv_id") or paper.get("reference_id")
+        text = f"{paper['title']} {paper['abstract']}".lower()
+        score = len(paper["abstract"]) / 400.0
+        for kw in ("agent", "multimodal", "reasoning", "benchmark", "search", "coding", "memory", "tool"):
+            if kw in text:
+                score += 1.0
+        for kw in ("habit", "procrastinat", "motivation", "attention", "plasticity", "entanglement", "meta-analysis"):
+            if kw in text:
+                score += 1.0
+        if "cited_by_count" in paper:
+            score += min(2.0, paper["cited_by_count"] / 200.0)
+        if paper.get("is_canonical"):
+            score += 6.0
+        if prefer_verified:
+            if pid in fetched:
+                score += 4.0
+            if pid in claims_map:
+                score += 4.0
+        return score
+
+
+def build_brief_from_state(state: ReActState, arxiv_id: str | None = None) -> ResearchBrief:
+    fetched = state.artifacts.get("fetched", {})
+    claims_map = dict(state.artifacts.get("claims", {}))
+    relevance_map = state.artifacts.get("relevance", {})
+
+    if arxiv_id is None:
+        arxiv_id = (
+            next(iter(claims_map.keys()), None)
+            or next(iter(fetched.keys()), None)
+            or next((p["arxiv_id"] for p in state.artifacts.get("papers", [])), None)
+        )
+    if arxiv_id is None:
+        raise ValueError("Cannot build ResearchBrief without a fetched paper")
+
+    paper = fetched.get(arxiv_id) or next(
+        (p for p in state.artifacts.get("papers", []) if p["arxiv_id"] == arxiv_id),
+        None,
+    )
+    if paper is None:
+        raise ValueError(f"No paper metadata available for {arxiv_id}")
+    if arxiv_id not in claims_map:
+        claims_map[arxiv_id] = _extract_from_abstract(paper)
+    claim_data = claims_map.get(arxiv_id, {"claims": [], "limitations": []})
+    relevance = relevance_map.get(arxiv_id, {"score": 0.75, "audience_relevance": "Relevant to AI tool users."})
+    claims = [VerifiedClaim(**c) for c in claim_data["claims"]]
+    limitations = list(claim_data["limitations"])
+
+    sources = [
+        ResearchSource(
+            url=paper["url"],
+            title=paper["title"].rstrip("."),
+            published=paper["published"],
+            relevance=relevance["score"],
+        )
+    ]
+    for other_id, other_claims in claims_map.items():
+        if other_id == arxiv_id or len(sources) >= 5:
+            continue
+        other_paper = fetched.get(other_id) or next(
+            (p for p in state.artifacts.get("papers", []) if p["arxiv_id"] == other_id),
+            None,
+        )
+        if other_paper is None:
+            continue
+        other_rel = relevance_map.get(other_id, {"score": 0.70})
+        sources.append(
+            ResearchSource(
+                url=other_paper["url"],
+                title=other_paper["title"].rstrip("."),
+                published=other_paper["published"],
+                relevance=other_rel["score"],
+            )
+        )
+        for c in other_claims["claims"]:
+            if len(claims) < 8:
+                claims.append(VerifiedClaim(**c))
+        for lim in other_claims["limitations"]:
+            if len(limitations) < 5 and lim not in limitations:
+                limitations.append(lim)
+
+    main_claim = claims[0].claim if claims else paper["abstract"][:180]
+    clean_title = paper["title"].rstrip(".")
+    hook = _make_hook(clean_title, main_claim, limitations)
+    angles = _make_angles(clean_title, claims, limitations)
+
+    primary_cat = paper["categories"][0] if paper["categories"] else "cs.AI"
+    confidence = 0.72
+    if arxiv_id in fetched:
+        confidence += 0.08
+    if claims:
+        confidence += 0.08
+    if limitations:
+        confidence += 0.04
+    if relevance["score"] >= 0.75:
+        confidence += 0.04
+
+    short_name = clean_title.split(":")[0].strip()
+    if short_name.lower().startswith("from ") and " to " in short_name.lower():
+        short_name = short_name.split(" to ", 1)[1]
+
+    brief = ResearchBrief(
+        topic=f"{clean_title} ({primary_cat})",
+        title=f"{short_name[:55]}: What New AI Research Shows",
+        summary=paper["abstract"][:650],
+        sources=sources,
+        verified_claims=claims,
+        limitations=limitations,
+        audience_relevance=relevance["audience_relevance"],
+        content_angles=angles,
+        suggested_hook=hook[:120],
+        confidence=round(min(0.98, confidence), 2),
+    )
+    all_papers = {p["arxiv_id"]: p for p in state.artifacts.get("papers", [])}
+    all_papers.update(fetched)
+    graph = EvidenceGraph.from_artifacts(
+        fetched=all_papers,
+        claims_map=claims_map,
+        relevance_map=relevance_map,
+        sources_retrieved=len(state.artifacts.get("papers", [])),
+    )
+    graph.data.metrics.sources_verified = len(fetched) if fetched else (1 if arxiv_id in all_papers else 0)
+    brief.evidence_graph = graph.data
+    brief.evidence_metrics = graph.refresh_metrics()
+    if brief.evidence_metrics.corroborated_claims > 0:
+        brief.confidence = round(min(0.98, brief.confidence + 0.03), 2)
+    return brief
+
+
+def _make_hook(title: str, claim: str, limitations: list[str]) -> str:
+    low = f"{title} {claim}".lower()
+    if any(k in low for k in ("vibe-coding", "coding", "code", "software")):
+        if "verif" in low:
+            return "Can AI write code that is actually verified, not just tested?"
+        return "Why does AI-generated code still fail in production?"
+    if "multimodal" in low or "multi-image" in low or "image" in low:
+        return "Can AI agents really reason across multiple images?"
+    if "memory" in low or "context" in low:
+        return "Can we give AI agents a longer, cheaper memory?"
+    if "agent" in low:
+        return "Why do AI agents still fail at complex tasks?"
+    if "hallucin" in low or "reliab" in low:
+        return "How reliable are AI answers when facts matter?"
+    if limitations:
+        return "What new AI research reveals about current AI limits"
+    return "What does the latest AI research actually show?"
+
+
+def _make_angles(title: str, claims: list[VerifiedClaim], limitations: list[str]) -> list[str]:
+    short = title.split(":")[0][:50]
+    if short.lower().startswith("from ") and " to " in short.lower():
+        short = short.split(" to ", 1)[1]
+    low = f"{title} {' '.join(c.claim for c in claims)}".lower()
+    if any(k in low for k in ("coding", "code", "software")):
+        return [
+            "Why AI coding needs human-architected verification, not just tests",
+            "How developers can audit AI-generated proofs and code",
+            "Moving from vibe-coding to verified-coding in real projects",
+        ]
+    angles = [f"What {short} means for everyday AI users"]
+    if limitations:
+        angles.append("Why bigger models still struggle with multi-step reasoning")
+    angles.append("How to test AI tools critically instead of trusting demos")
+    return angles[:3]
+
+
+class ResearchAgent:
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self.registry = ToolRegistry()
+        self.registry.register(
+            "search_arxiv",
+            "Search recent AI papers on arXiv by keyword query, sorted by submission date.",
+            ArxivSearchArgs,
+            search_arxiv,
+            timeout_seconds=25.0,
+        )
+        self.registry.register(
+            "fetch_paper",
+            "Fetch and verify canonical arXiv metadata and abstract for a specific arXiv ID.",
+            FetchPaperArgs,
+            fetch_paper,
+            timeout_seconds=25.0,
+        )
+        self.registry.register(
+            "extract_claims",
+            "Extract claims and limitations directly supported by verbatim sentences of a fetched paper's abstract.",
+            ExtractClaimsArgs,
+            extract_claims,
+            timeout_seconds=10.0,
+        )
+        self.registry.register(
+            "search_references",
+            "Search peer-reviewed scholarly literature (OpenAlex) across psychology, neuroscience, and science with abstracts and DOIs.",
+            SearchReferencesArgs,
+            search_references,
+            timeout_seconds=25.0,
+        )
+        self.registry.register(
+            "fetch_reference",
+            "Fetch and verify canonical OpenAlex metadata and abstract for a specific reference ID.",
+            FetchReferenceArgs,
+            fetch_reference,
+            timeout_seconds=25.0,
+        )
+        self.registry.register(
+            "extract_reference_claims",
+            "Extract verbatim findings and limitations from a fetched scholarly reference's abstract.",
+            ExtractReferenceClaimsArgs,
+            extract_reference_claims_tool,
+            timeout_seconds=10.0,
+        )
+        self.registry.register(
+            "assess_relevance",
+            "Score audience relevance (0-1) of a fetched paper or scholarly reference for a general audience.",
+            AssessRelevanceArgs,
+            assess_relevance,
+            timeout_seconds=10.0,
+        )
+        self.policy = ResearchOfflinePolicy(max_iterations=8)
+        self.engine = ReActEngine(
+            self.registry,
+            self.settings,
+            policy=self.policy,
+        )
+
+    async def run(self, task: str, max_iterations: int = 8) -> ResearchResponse:
+        self.engine.max_iterations = max_iterations
+        self.policy.max_iterations = max_iterations
+        state = await self.engine.run(
+            agent_name="ResearchAgent",
+            task=task,
+        )
+        try:
+            brief = ResearchBrief.model_validate(state.artifacts.get("final") or {})
+        except Exception:
+            if is_arxiv_task(state.task):
+                brief = build_brief_from_state(state)
+            else:
+                brief = build_reference_brief(state.task, state)
+
+        trace = [
+            {
+                "step": s.index,
+                "thought": s.thought,
+                "action": s.action,
+                "arguments": s.arguments,
+                "observation": s.observation,
+                "status": s.status,
+                "latency_ms": s.latency_ms,
+            }
+            for s in state.steps
+        ]
+        return ResearchResponse(
+            brief=brief,
+            stop_reason=state.stop_reason or "unknown",
+            iterations=state.iterations,
+            trace=trace,
+            evidence_metrics=brief.evidence_metrics,
+        )
