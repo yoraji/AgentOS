@@ -8,6 +8,7 @@ from app.agent.audience_intelligence import AudienceIntelligence
 from app.agent.performance_intelligence import PerformanceIntelligence
 from app.agent.production_agent import ProductionAgent
 from app.agent.quality_agent import QualityAgent
+from app.agent.reference_sources import match_evergreen
 from app.agent.react.engine import CancelCheck, ExecutionCancelledError, ReActEventCallback
 from app.agent.research_agent import ResearchAgent
 from app.agent.script_agent import ScriptAgent
@@ -80,6 +81,9 @@ class ContentOrchestrator:
             )
 
         assert task is not None
+        known_topic = match_evergreen(task)
+        if pillar is None and known_topic:
+            pillar = known_topic["pillar"]
         slug = re.sub(r"[^a-z0-9]+", "-", task.lower()).strip("-")[:34] or "research"
         resolved_run_id = run_id or f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-pipeline-{slug}"
         work_dir = self.settings.output_dir / resolved_run_id
@@ -176,13 +180,15 @@ class ContentOrchestrator:
                     "agent_name": "QualityAgent",
                     "attempt": attempt + 1,
                     "approved": quality.approved,
+                    "draft": quality.draft,
                     "fact_check_score": quality.fact_check_score,
                     "originality_score": quality.originality_score,
                     "script_score": quality.script_score,
                     "issues": quality.issues,
                 },
             )
-            if quality.approved or attempt == 2:
+            # A draft is as good as the offline writer gets; another pass would return the same text.
+            if quality.approved or quality.draft or attempt == 2:
                 break
             previous = script
             quality_feedback = quality
@@ -214,8 +220,13 @@ class ContentOrchestrator:
             with (self.settings.output_dir / "audience_metrics.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record) + "\n")
 
+        publish_status = (
+            "pending_human_approval" if quality.approved
+            else "draft_needs_review" if quality.draft
+            else "blocked_by_quality_gate"
+        )
         production = None
-        if produce_media and quality.approved:
+        if produce_media and (quality.approved or quality.draft):
             self._check_cancel(cancel_check, "production")
             self._emit(
                 on_event,
@@ -225,6 +236,7 @@ class ContentOrchestrator:
             production = await self.production.produce(
                 script, work_dir, seed=seed, illustrate_scenes=illustrate_scenes
             )
+            production.publish_status = publish_status
             (work_dir / "production_result.json").write_text(
                 production.model_dump_json(indent=2), encoding="utf-8"
             )
@@ -247,7 +259,6 @@ class ContentOrchestrator:
                     {"artifact_type": "video", "path": production.video_path, "agent_name": "ProductionAgent"},
                 )
 
-        publish_status = "pending_human_approval" if quality.approved else "blocked_by_quality_gate"
         response = OrchestrateResponse(
             run_dir=str(work_dir.resolve()),
             research=brief,

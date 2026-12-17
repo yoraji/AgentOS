@@ -14,6 +14,7 @@ OPENALEX_API = "https://api.openalex.org/works"
 EVERGREEN_TOPICS: list[dict[str, Any]] = [
     {
         "topic": "Why do we procrastinate on things that matter?",
+        "phrases": ["procrastinat"],
         "pillar": ContentPillar.PSYCHOLOGY_DISCIPLINE,
         "query": "procrastination temporal motivation meta-analysis",
         "doi": "10.1037/0033-2909.133.1.65",
@@ -29,6 +30,7 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "How if-then plans beat willpower",
+        "phrases": ["implementation intention", "if-then plan"],
         "pillar": ContentPillar.PSYCHOLOGY_DISCIPLINE,
         "query": "implementation intentions goal achievement",
         "doi": "10.1037/0003-066X.54.7.493",
@@ -44,6 +46,7 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "How long does it really take to build a habit?",
+        "phrases": ["habit"],
         "pillar": ContentPillar.PSYCHOLOGY_DISCIPLINE,
         "query": "habit formation real world automaticity",
         "doi": "10.1002/ejsp.674",
@@ -59,6 +62,7 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "Why task-switching leaves attention residue",
+        "phrases": ["attention residue"],
         "pillar": ContentPillar.PSYCHOLOGY_DISCIPLINE,
         "query": "attention residue task switching Leroy",
         "hook": "Your brain keeps a tab open after every switch",
@@ -73,6 +77,7 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "Why spaced repetition beats cramming",
+        "phrases": ["spaced repetition", "spaced practice", "distributed practice", "spacing effect", "cramming"],
         "pillar": ContentPillar.PSYCHOLOGY_DISCIPLINE,
         "query": "distributed practice verbal recall quantitative synthesis",
         "doi": "10.1037/0033-2909.132.3.354",
@@ -88,6 +93,7 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "What self-determination theory says about real motivation",
+        "phrases": ["self-determination", "self determination", "intrinsic motivation"],
         "pillar": ContentPillar.PSYCHOLOGY_DISCIPLINE,
         "query": "self determination theory autonomy competence relatedness",
         "doi": "10.1207/S15327965PLI1104_01",
@@ -103,6 +109,8 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "Why AI models forget earlier instructions",
+        "phrases": ["long context", "long-context", "lost in the middle", "forget earlier"],
+        "doi": "10.1162/tacl_a_00638",
         "pillar": ContentPillar.AI_TECHNOLOGY_FUTURE,
         "query": "",
         "arxiv_query": "lost in the middle long context language models",
@@ -117,6 +125,8 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "How RAG helps AI answer from your own documents",
+        "phrases": ["retrieval augmented", "retrieval-augmented", "rag "],
+        "doi": "10.48550/arxiv.2005.11401",
         "pillar": ContentPillar.AI_TECHNOLOGY_FUTURE,
         "query": "",
         "arxiv_query": "retrieval augmented generation knowledge intensive",
@@ -131,6 +141,7 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "Can AI agents really reason across multiple images?",
+        "phrases": ["multimodal", "multi-image", "multiple images"],
         "pillar": ContentPillar.AI_TECHNOLOGY_FUTURE,
         "query": "",
         "arxiv_query": "multimodal agents reasoning benchmark",
@@ -145,6 +156,8 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "Why gravitational time dilation is real",
+        "phrases": ["time dilation", "relativistic effects"],
+        "doi": "10.12942/lrr-2003-1",
         "pillar": ContentPillar.SCIENCE_DISCOVERIES,
         "query": "gravitational time dilation general relativity GPS",
         "hook": "Time literally runs slower near heavy objects",
@@ -158,6 +171,8 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "Why we have explored so little of the deep ocean",
+        "phrases": ["deep ocean", "deep sea", "deep-sea", "seafloor"],
+        "doi": "10.1126/sciadv.adp8602",
         "pillar": ContentPillar.SCIENCE_DISCOVERIES,
         "query": "deep sea exploration pressure mapping ocean floor",
         "hook": "Why the deep sea is harder to explore than space",
@@ -171,6 +186,8 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "How neuroplasticity lets adult brains keep changing",
+        "phrases": ["neuroplastic", "brain plasticity"],
+        "doi": "10.1155/2014/541870",
         "pillar": ContentPillar.SCIENCE_DISCOVERIES,
         "query": "adult neuroplasticity brain plasticity learning review",
         "hook": "Can your adult brain really rewire itself?",
@@ -184,6 +201,8 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
     {
         "topic": "What quantum entanglement can and cannot do",
+        "phrases": ["entanglement"],
+        "doi": "10.1103/revmodphys.81.865",
         "pillar": ContentPillar.SCIENCE_DISCOVERIES,
         "query": "quantum entanglement Bell inequality no communication",
         "hook": "Can quantum entanglement send messages faster than light?",
@@ -197,11 +216,23 @@ EVERGREEN_TOPICS: list[dict[str, Any]] = [
     },
 ]
 
-FINDING_MARKERS = (
-    "we found", "results show", "results showed", "our results", "this study found",
-    "we show", "we showed", "we demonstrate", "we propose", "we present", "we develop",
-    "we introduce", "meta-analysis", "suggests that", "consistent with", "associated with",
-    "predicts", "predictors", "predictor", "we identified", "we reveal", "we report", "confirmed", "experiments show",
+# What a study found...
+FINDING_PATTERN = re.compile(
+    r"\b(?:(?:we|i|researchers|results?|findings|analys[ie]s|data|evidence|research|studies|experiments?)\b[^.]{0,40}"
+    r"\b(?:find|found|show|shows|showed|reveals?|revealed|suggests?|indicates?|indicated|demonstrates?|demonstrated|confirm(?:s|ed)?|observed?)"
+    r"|increas(?:es|ed)|decreas(?:es|ed)|degrades?|improv(?:es|ed)|outperform\w*|associated with|predictors? of|did not|ranged from"
+    r"|(?:more|less|fewer|higher|lower|better|worse|faster|slower)\b[^.]{0,60}\bthan|per\s?cent|effect size|generally accepted|state-of-the-art on)\b"
+    r"|\d%",
+    re.I,
+)
+# ...as opposed to what it set out to do, which tells a viewer nothing.
+AIM_PATTERN = re.compile(
+    r"^(?:to|in order to) (?:investigate|determine|examine|assess|explore|test|quantify|understand|evaluate|summari[sz]e)\b"
+    r"|\bwe (?:also |finally )?(?:discuss|explore|analy[sz]e|compare|investigate|review|propose|present|introduce|develop|advocate|summari[sz]e)\b"
+    r"|\bthis (?:paper|article|review|study) (?:reviews|examines|discusses|provides|calculates|constructs|investigates|aims|explores|proposes|presents)\b"
+    r"|\b(?:was|were|is|are|be) (?:examined|reviewed|discussed|explained|conducted|investigated|proposed|assessed)\b"
+    r"|\bperformed an? |\bfuture (?:research|work)\b|^(?:purpose|objectives?|aims?|background|copyright)\b",
+    re.I,
 )
 
 LIMITATION_MARKERS = (
@@ -222,19 +253,55 @@ def _split_sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if 25 < len(p.strip()) <= 380]
 
 
+def finding_strength(sentence: str) -> int:
+    """Positive for a reported result, negative for a statement of aims or methods."""
+    score = min(3, len(FINDING_PATTERN.findall(sentence)))
+    score += 1 if score and re.search(r"\d", sentence) else 0
+    return score - (3 if AIM_PATTERN.search(sentence) else 0)
+
+
+def _topic_words(text: str) -> set[str]:
+    """Crude stems, so 'agent' meets 'agentic' and 'explored' meets 'exploration'."""
+    return {w[:5] for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in TOPIC_STOPWORDS}
+
+
+TOPIC_STOPWORDS = (
+    "what", "does", "with", "that", "this", "from", "your", "really", "have", "when", "where", "which", "about",
+    "into", "them", "they", "their", "there", "make", "makes", "more", "most", "some", "than", "then", "will",
+    "would", "could", "should", "help", "helps", "keep", "thing", "things", "people", "find", "recent", "latest",
+    "research", "study", "studies", "paper", "papers", "explain",
+)
+
+
+def is_on_topic(task: str, title: str, abstract: str) -> bool:
+    """Shared words are not enough ('implement', 'goal'), so catalog topics must match a defining phrase."""
+    text = f"{title} {abstract}".lower()
+    evergreen = match_evergreen(task)
+    if evergreen:
+        return any(phrase in text for phrase in evergreen["phrases"])
+    wanted = _topic_words(task)
+    return not wanted or len(wanted & _topic_words(text)) / len(wanted) >= 0.5
+
+
+def filter_references(task: str, refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep on-topic work, and prefer work other researchers have cited."""
+    on_topic = [r for r in refs if r.get("is_canonical") or is_on_topic(task, r["title"], r["abstract"])]
+    cited = [r for r in on_topic if r.get("is_canonical") or r.get("cited_by_count", 0) >= MIN_CITATIONS]
+    return cited or on_topic
+
+
+MIN_CITATIONS = 5
+
+
 def match_evergreen(task: str) -> dict[str, Any] | None:
-    low = task.lower()
-    best: dict[str, Any] | None = None
-    best_score = 0
-    stop = {"what", "why", "how", "does", "the", "and", "for", "with", "that", "this", "from", "your", "really"}
-    task_tokens = {t for t in re.findall(r"[a-z]{4,}", low) if t not in stop}
+    low = f"{task.lower()} "
     for entry in EVERGREEN_TOPICS:
-        entry_tokens = set(re.findall(r"[a-z]{4,}", entry["topic"].lower())) - stop
-        score = len(task_tokens & entry_tokens)
-        if score > best_score:
-            best = entry
-            best_score = score
-    return best if best_score >= 1 else None
+        if any(phrase in low for phrase in entry["phrases"]):
+            return entry
+    # One shared word ("brains", "models") is a coincidence, not the same topic.
+    words = _topic_words(task)
+    best = max(EVERGREEN_TOPICS, key=lambda e: len(words & _topic_words(e["topic"])))
+    return best if len(words & _topic_words(best["topic"])) >= 2 else None
 
 
 def is_arxiv_task(task: str) -> bool:
@@ -351,18 +418,16 @@ async def query_openalex(
 
 def extract_reference_claims(abstract: str, url: str) -> dict[str, Any]:
     sentences = _split_sentences(abstract)
-    claims: list[dict[str, str]] = []
-    limitations: list[str] = []
-    for sentence in sentences:
-        low = sentence.lower()
-        if any(m in low for m in LIMITATION_MARKERS) and len(limitations) < 3:
-            limitations.append(sentence)
-        elif any(m in low for m in FINDING_MARKERS) and len(claims) < 3:
-            claims.append({"claim": sentence, "source_url": url, "evidence": sentence, "kind": "finding"})
-    if not claims and sentences:
-        claims.append({"claim": sentences[0], "source_url": url, "evidence": sentences[0], "kind": "finding"})
-    if not claims:
+    limitations = [x for x in sentences if any(m in x.lower() for m in LIMITATION_MARKERS)][:3]
+    rest = [x for x in sentences if x not in limitations]
+    findings = sorted((x for x in rest if finding_strength(x) > 0), key=finding_strength, reverse=True)[:3]
+    kind = "finding"
+    if not findings:  # Say so, rather than passing an aim or a background remark off as a result.
+        kind = "background"
+        findings = [x for x in rest if finding_strength(x) == 0][:2] or sentences[:1]
+    if not findings:
         raise ValueError("No verifiable claim sentence found in reference abstract")
+    claims = [{"claim": x, "source_url": url, "evidence": x, "kind": kind} for x in findings]
     return {"claims": claims, "limitations": limitations}
 
 

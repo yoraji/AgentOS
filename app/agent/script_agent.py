@@ -67,6 +67,8 @@ Strict grounding rules:
 - Use ONLY facts present in ResearchBrief.verified_claims, limitations, summary, and sources.
 - Never invent statistics, dates, study sizes, company names, or capabilities not in the brief.
 - Attribute naturally in spoken English: say "A recent study..." or "Researchers found..." for peer-reviewed DOI sources, and "A recent arXiv paper..." ONLY when the source URL contains arxiv.org. Never call psychology or space science "AI research".
+- Tell the viewer what was FOUND, in your own plain words. Never copy abstract sentences, never describe what a study set out to do, and never write as the authors ("we show").
+- Every sentence must be complete and make sense when heard once.
 - Mention at least one real limitation or boundary when the brief provides one, without sounding academic.
 
 Retention rules:
@@ -178,7 +180,7 @@ class ScriptAgent:
 
         plain_claims = [c for c in brief.verified_claims if self._jargon_count(c.claim) == 0]
         ranked_claims = sorted(
-            plain_claims or brief.verified_claims,
+            [c for c in plain_claims if c.kind != "background"] or plain_claims or brief.verified_claims,
             key=lambda c: (self._jargon_count(c.claim), len(c.claim.split())),
         )
         claim_1 = self._speakable_claim(ranked_claims[0].claim, max(9, int(expl_budget - 8)))
@@ -529,6 +531,13 @@ class ScriptAgent:
     def _speakable_claim(text: str, max_words: int) -> str:
         clean = re.sub(r"\s+", " ", text.strip())
         clean = re.sub(r"^However,\s+", "", clean, flags=re.I)
+        # "In particular, we observe that X" -> "X": the viewer only needs the finding.
+        bare = re.sub(
+            r"^(?:[^,]{0,40},\s+)?(?:we|results|analyses|data)\s+(?:also\s+)?(?:find|found|observe|observed|show|showed|suggest|indicate)\s+that\s+",
+            "", clean, flags=re.I,
+        )
+        if bare != clean:
+            clean = bare[0].upper() + bare[1:]
         for marker in (" reveals that ", " found that ", " shows that ", " showed that ", " suggests that ", " suggest that ", " demonstrated that ", " demonstrate that "):
             if marker in clean.lower() and len(clean.split()) > max_words:
                 idx = clean.lower().index(marker) + len(marker)
@@ -551,8 +560,7 @@ class ScriptAgent:
                 head = clean.split(sep, 1)[0].strip()
                 if 8 <= len(head.split()) <= max_words + 3 and not head.lower().endswith(("the", "a", "an", "of", "to", "and", "with")):
                     return head.rstrip(". ").rstrip(",;:") + "."
-        shortened = EducatorAgent._shorten(clean, max_words)
-        return shortened.rstrip(". ").rstrip(",;:") + "."
+        return clean.rstrip(". ").rstrip(",;:") + "."  # Too long beats cut off mid-thought.
 
     @staticmethod
     def _fit_budget(core: str, extras: list[str], budget: float) -> str:

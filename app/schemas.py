@@ -290,6 +290,8 @@ class ClaimCheck(BaseModel):
 
 class QualityReport(BaseModel):
     approved: bool
+    # Passed the offline checks, but no AI fact-check ran: usable for review, never publishable as is.
+    draft: bool = False
     fact_check_score: float = Field(ge=0.0, le=10.0)
     originality_score: float = Field(ge=0.0, le=10.0)
     script_score: float = Field(ge=0.0, le=10.0)

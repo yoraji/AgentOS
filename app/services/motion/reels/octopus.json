@@ -1,0 +1,56 @@
+{
+  "title": "This animal thinks with its arms",
+  "topic": "Why octopuses are the strangest minds in the ocean",
+  "voice": "Microsoft Zira Desktop",
+  "voice_rate": 1,
+  "scenes": [
+    {
+      "kind": "hook", "mascot": "octopus", "accent": "#FF4D6D",
+      "narration": "This animal thinks with its arms. Seriously.",
+      "headline": "IT THINKS WITH ITS ARMS", "keywords": ["ARMS"], "cues": ["arms"]
+    },
+    {
+      "kind": "counter", "accent": "#3DDCFF",
+      "narration": "An octopus has around 500 million neurons. That's about as many as a dog.",
+      "value": 500, "value_suffix": "M", "value_label": "NEURONS",
+      "subtitle": "ABOUT AS MANY AS A DOG", "cues": ["million", "dog"]
+    },
+    {
+      "kind": "split", "mascot": "octopus", "accent": "#B8FF3D",
+      "narration": "But most of them aren't in its brain. Two thirds are in its arms.",
+      "headline": "WHERE ARE THEY?", "keywords": ["WHERE"],
+      "fraction": 0.667, "split_label": "2/3 IN THE ARMS", "cues": ["Two", "arms"]
+    },
+    {
+      "kind": "arm", "accent": "#FFC53D",
+      "narration": "So even cut off from the brain, an arm can feel danger, and pull away by itself.",
+      "headline": "NO BRAIN NEEDED", "keywords": ["NO"], "subtitle": "BRAIN DISCONNECTED", "cues": ["danger"]
+    },
+    {
+      "kind": "icons", "mascot": "octopus", "accent": "#FF4D6D",
+      "narration": "It also has three hearts. And when it swims, one of them stops.",
+      "headline": "3 HEARTS", "keywords": ["3"],
+      "icon": "heart", "icon_count": 3, "icon_labels": ["GILL", "BODY", "GILL"],
+      "icon_stop_index": 1, "stop_label": "STOPPED", "cues": ["swims", "stops"]
+    },
+    {
+      "kind": "flood", "accent": "#3D8BFF",
+      "narration": "Even its blood is different. It's blue, because it carries oxygen with copper, not iron.",
+      "headline": "BLUE BLOOD", "keywords": ["BLUE"], "subtitle": "COPPER, NOT IRON", "cues": ["blue", "copper"]
+    },
+    {
+      "kind": "cta", "mascot": "octopus", "accent": "#B18CFF",
+      "narration": "Three hearts. Blue blood. Arms that think. Which one surprised you most? Follow for more strange science.",
+      "headline": "WHICH ONE SURPRISED YOU?", "keywords": ["SURPRISED"],
+      "icon_labels": ["3 HEARTS", "BLUE BLOOD", "THINKING ARMS"], "subtitle": "FOLLOW",
+      "cues": ["hearts", "blood", "think", "Follow"]
+    }
+  ],
+  "sources": [
+    "https://www.smithsonianmag.com/science-nature/ten-curious-facts-about-octopuses-7625828/",
+    "https://aqua.org/stories/2020-10-08-an-ode-to-the-octopus",
+    "https://en.wikipedia.org/wiki/Octopus",
+    "https://www.scientificamerican.com/blog/octopus-chronicles/even-severed-octopus-arms-have-smart-moves/"
+  ],
+  "hashtags": ["#octopus", "#ocean", "#science", "#animalfacts", "#learnontiktok"]
+}

@@ -5,8 +5,9 @@ from pathlib import Path
 
 from app.agent.critic import LessonCriticAgent
 from app.agent.evidence_graph import EvidenceGraph
+from app.agent.fact_checker import FactChecker, structural_problem
 from app.config import Settings, get_settings
-from app.schemas import ClaimCheck, LessonPackage, QualityReport, ResearchBrief
+from app.schemas import ClaimCheck, EvidenceNodeType, LessonPackage, QualityReport, ResearchBrief
 
 FRAMING_MARKERS = (
     "according to",
@@ -23,6 +24,7 @@ class QualityAgent:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.critic = LessonCriticAgent(self.settings)
+        self.fact_checker = FactChecker(self.settings)
 
     async def evaluate(
         self,
@@ -34,35 +36,37 @@ class QualityAgent:
     ) -> QualityReport:
         graph = EvidenceGraph.from_research_brief(brief)
 
-        checks: list[ClaimCheck] = []
         issues: list[str] = []
         notes: list[str] = []
-        factual_sentences = 0
-        supported_count = 0
+        statements = [(s, beat.beat_type.value) for beat in lesson.beats for s in self._sentences(beat.narration)]
 
-        for beat in lesson.beats:
-            beat_type = beat.beat_type.value
-            for sentence in self._sentences(beat.narration):
-                verdict = graph.verify_statement(sentence, beat_type=beat_type)
-                factual_sentences += 1
-                checks.append(
-                    ClaimCheck(
-                        sentence=sentence,
-                        supported=verdict.supported,
-                        matched_source_url=verdict.matched_source_url,
-                        note=verdict.reason,
-                    )
-                )
-                if verdict.supported:
-                    supported_count += 1
-                else:
-                    if "Numbers" in verdict.reason:
-                        issues.append(f"Unsupported numeric claim: {sentence}")
-                        notes.append("Remove or correct numbers so every figure matches a single source in the Evidence Graph.")
-                    else:
-                        issues.append(f"Unsupported claim: {sentence}")
-                        notes.append("Rewrite this sentence using only verified_claims or limitations in the Evidence Graph.")
+        checks: list[ClaimCheck] | None = None
+        if self.fact_checker.available:
+            try:
+                checks = await self._check_with_ai(statements, graph)
+            except Exception as exc:  # noqa: BLE001 - an unavailable checker must hold the script, not pass it
+                notes.append(f"AI fact-check failed ({type(exc).__name__}); the script is held as a draft.")
+        ai_checked = checks is not None
+        if checks is None:
+            checks = self._check_by_wording(statements, graph)
 
+        source_texts = [
+            n.text for n in graph.data.nodes.values() if n.node_type != EvidenceNodeType.STATEMENT
+        ]
+        broken = False
+        for check in checks:
+            if not check.supported:
+                kind = "numeric claim" if "Numbers" in check.note else "claim"
+                issues.append(f"Unsupported {kind}: {check.sentence} ({check.note})")
+                notes.append("Rewrite unsupported sentences using only what the sources actually found.")
+            problem = structural_problem(check.sentence, source_texts)
+            if problem:
+                broken = True
+                issues.append(f"Broken sentence: {check.sentence} ({problem})")
+                notes.append("Rewrite broken sentences as complete, spoken English that states the finding.")
+
+        factual_sentences = len(checks)
+        supported_count = sum(check.supported for check in checks)
         fact_score = round(10.0 * supported_count / max(1, factual_sentences), 2)
         metrics = graph.refresh_metrics()
 
@@ -78,9 +82,17 @@ class QualityAgent:
             issues.extend(critique.issues)
             notes.extend(critique.revision_notes)
 
-        approved = fact_score >= 8.0 and originality_score >= 7.0 and critique.approved and duplicate_of is None
+        passed = (
+            fact_score >= 8.0 and originality_score >= 7.0 and critique.approved and duplicate_of is None and not broken
+        )
+        if ai_checked:
+            # Meaning was checked, so a single false sentence is enough to stop the script.
+            passed = passed and supported_count == factual_sentences
+        elif passed:
+            issues.append("Draft only: no AI fact-check ran, so this script cannot be approved.")
         return QualityReport(
-            approved=approved,
+            approved=passed and ai_checked,
+            draft=passed and not ai_checked,
             fact_check_score=fact_score,
             originality_score=originality_score,
             script_score=critique.score,
@@ -91,6 +103,32 @@ class QualityAgent:
             evidence_metrics=metrics,
             evidence_graph=graph.data,
         )
+
+    async def _check_with_ai(self, statements: list[tuple[str, str]], graph: EvidenceGraph) -> list[ClaimCheck]:
+        verdicts = await self.fact_checker.check([s for s, _ in statements], graph.data)
+        checks: list[ClaimCheck] = []
+        for (sentence, beat_type), (verdict, url) in zip(statements, verdicts, strict=True):
+            supported = verdict.verdict in ("supported", "framing") and verdict.readable
+            note = verdict.note if verdict.readable else f"Not readable as spoken English. {verdict.note}"
+            graph.record_statement(sentence, beat_type, supported, url)
+            checks.append(ClaimCheck(
+                sentence=sentence, supported=supported, matched_source_url=url, note=f"{verdict.verdict}: {note}"
+            ))
+        return checks
+
+    @staticmethod
+    def _check_by_wording(statements: list[tuple[str, str]], graph: EvidenceGraph) -> list[ClaimCheck]:
+        """Offline fallback. Word overlap cannot tell true from false, so it never leads to approval."""
+        checks: list[ClaimCheck] = []
+        for sentence, beat_type in statements:
+            verdict = graph.verify_statement(sentence, beat_type=beat_type)
+            checks.append(ClaimCheck(
+                sentence=sentence,
+                supported=verdict.supported,
+                matched_source_url=verdict.matched_source_url,
+                note=verdict.reason,
+            ))
+        return checks
 
     def _check_duplicates(self, lesson: LessonPackage, exclude_dir: Path | None) -> tuple[str | None, float]:
         out_dir = self.settings.output_dir

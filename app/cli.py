@@ -1,9 +1,13 @@
 import argparse
 import asyncio
 import os
+import re
+import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from app.agent.creative import EvaluationDecisionState, EvaluationEngine, EvaluationReport
 from app.agent.educator_agent import EducatorAgent
@@ -12,11 +16,14 @@ from app.agent.production_agent import ProductionAgent
 from app.agent.research_agent import ResearchAgent
 from app.agent.topic_discovery import TopicDiscovery, parse_trend_file
 from app.config import Settings, get_settings
-from app.schemas import ContentPillar
+from app.schemas import ContentPillar, OrchestrateResponse
 from app.services.character_service import CharacterService
 from app.services.lesson_pipeline import LessonPipeline
 from app.services.orchestrator import ContentOrchestrator
 from app.services.pipeline import VideoPipeline
+
+if TYPE_CHECKING:
+    from app.services.motion.spec import ReelSpec
 
 
 EVALUATION_EXIT_CODES = {
@@ -94,6 +101,55 @@ async def _run_evaluate_video(settings: Settings, args: argparse.Namespace) -> i
     return EVALUATION_EXIT_CODES[decision.decision_state]
 
 
+def _run_reel(settings: Settings, spec_path: str) -> int:
+    from app.services.motion.reel import load_spec
+
+    try:
+        spec = load_spec(Path(spec_path).expanduser() if spec_path else None)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    slug = re.sub(r"[^a-z0-9]+", "-", spec.title.lower()).strip("-")[:40]
+    return _render_reel_spec(spec, (settings.output_dir / f"{datetime.now():%Y%m%d-%H%M%S}-reel-{slug}").resolve())
+
+
+def _run_pipeline_reel(settings: Settings, result: OrchestrateResponse) -> int:
+    """Animate the script the agents just wrote; never animates one the Quality gate rejected."""
+    from app.services.motion.from_script import reel_from_script
+
+    if not (result.quality.approved or result.quality.draft):
+        print("Reel skipped: the script was blocked by the quality gate.", file=sys.stderr)
+        return 1
+    if result.quality.draft:
+        print("WARNING: DRAFT reel. No AI fact-check ran, so read the script before publishing.", file=sys.stderr)
+    try:
+        spec = reel_from_script(
+            result.script,
+            result.production.scene_images if result.production else [],
+            [source.url for source in result.research.sources],
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return _render_reel_spec(spec, Path(result.run_dir) / "reel")
+
+
+def _render_reel_spec(spec: "ReelSpec", out_dir: Path) -> int:
+    from app.services.motion.reel import render_reel
+
+    try:
+        print(f"Rendering reel: {spec.title}")
+        result = render_reel(spec, out_dir)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if result.voice_provider == "silent":
+        print("WARNING: no Windows voice available; the reel has captions and music but no narration.", file=sys.stderr)
+    print(f"Reel: {result.video_path} ({result.duration:.1f}s, voice={result.voice_provider})")
+    print(f"Cover: {result.cover_path}")
+    return 0
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description="AgentOs: ReAct research and Sensei AI content pipeline.")
     parser.add_argument("topic", nargs="?", help="Topic or research task, e.g. 'Why do we procrastinate on things that matter?'")
@@ -122,11 +178,19 @@ async def main() -> int:
     parser.add_argument("--with-video", action="store_true", help="Also render the lesson as a narrated 9:16 MP4")
     parser.add_argument("--revisions", type=int, default=2, help="Max lesson self-revision passes (0-4)")
     parser.add_argument("--seed", type=int, default=None, help="Optional seed for reproducible offline generation")
+    parser.add_argument(
+        "--reel", nargs="?", const="", default=None, metavar="SPEC.json",
+        help="Render an animated motion-graphics reel from a ReelSpec JSON (default: the built-in octopus reel). With --auto: also animate the approved script",
+    )
     parser.add_argument("--control-center", action="store_true", help="Start the AgentOS Control Center API + web UI and open it in the default browser")
     parser.add_argument("--host", type=str, default=None, help="Control Center bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Control Center bind port (default: 8000)")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser when starting --control-center")
     args = parser.parse_args()
+    if args.auto and args.reel:  # `--auto --reel "My topic"`: argparse hands the topic to --reel.
+        if args.topic:
+            parser.error("--reel takes no SPEC.json with --auto; the agents write the script")
+        args.topic, args.reel = args.reel, ""
 
     settings = get_settings()
     pillar = ContentPillar(args.pillar) if args.pillar else None
@@ -140,6 +204,9 @@ async def main() -> int:
             port=args.port,
             open_browser=not args.no_browser,
         )
+
+    if args.reel is not None and not args.auto:
+        return _run_reel(settings, args.reel)
 
     if args.evaluate_video:
         return await _run_evaluate_video(settings, args)
@@ -258,7 +325,7 @@ async def main() -> int:
             print(f"Audience hook ({a.hook_type.value}): {a.suggested_hook}")
             if a.risks:
                 print(f"Audience risks: {a.risks}")
-        print(f"Quality gate: approved={result.quality.approved} "
+        print(f"Quality gate: approved={result.quality.approved} draft={result.quality.draft} "
               f"(fact={result.quality.fact_check_score}, originality={result.quality.originality_score}, script={result.quality.script_score})")
         if result.quality.issues:
             print(f"Quality notes: {result.quality.issues}")
@@ -267,6 +334,8 @@ async def main() -> int:
             print(f"Video: {result.production.video_path}")
             print(f"Illustrated scenes: {len(result.production.scene_images)}")
         print(f"Publish status: {result.publish_status}")
+        if args.reel is not None:
+            return _run_pipeline_reel(settings, result)
         return
 
     if args.lesson:

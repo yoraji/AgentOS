@@ -112,12 +112,18 @@ risks (list of misleading interpretations or sensitivity risks), recommended_dur
 """
 
 
+def _mentions(keyword: str, text: str) -> bool:
+    """Match from the start of a word. Short keywords must be whole words: 'ai' is not in 'daily', nor 'space' in 'spaced'."""
+    ending = r"s?\b" if len(keyword.strip()) <= 5 else ""
+    return re.search(rf"\b{re.escape(keyword.strip())}{ending}", text) is not None
+
+
 def classify_pillar(text: str, hint: ContentPillar | None = None) -> ContentPillar:
     if hint is not None:
         return hint
     low = text.lower()
     scores = {
-        pillar: sum(1 for kw in keywords if kw in low)
+        pillar: sum(1 for kw in keywords if _mentions(kw, low))
         for pillar, keywords in PILLAR_LEXICON.items()
     }
     best = max(scores, key=lambda p: scores[p])
@@ -125,7 +131,7 @@ def classify_pillar(text: str, hint: ContentPillar | None = None) -> ContentPill
         return best
     if "?" in text and any(w in low for w in ("feel", "think", "want", "afraid", "lazy", "tired")):
         return ContentPillar.PSYCHOLOGY_DISCIPLINE
-    return ContentPillar.AI_TECHNOLOGY_FUTURE
+    return ContentPillar.SCIENCE_DISCOVERIES  # Unknown topics need scholarly sources, not AI preprints.
 
 
 def _clamp(value: float) -> float:

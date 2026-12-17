@@ -5,3 +5,5 @@ import os
 # Tests that need Claude pass anthropic_api_key=... explicitly (and mock the SDK client).
 os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ.pop("LLM_PROVIDER", None)
+# Real speech would make render tests slow and dependent on the machine.
+os.environ["WINDOWS_TTS_VOICE"] = ""

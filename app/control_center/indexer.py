@@ -214,6 +214,8 @@ class ArtifactIndexer:
 
     @staticmethod
     def _status_from_pipeline(publish_status: Any, quality_approved: bool | None, has_video: bool) -> RunStatus:
+        if publish_status == "draft_needs_review":
+            return RunStatus.COMPLETED
         if publish_status == "blocked_by_quality_gate" or quality_approved is False:
             return RunStatus.BLOCKED
         if has_video and publish_status == "pending_human_approval":
@@ -297,8 +299,8 @@ class ArtifactIndexer:
                     run_id=run_id,
                     event_type="run.stage_completed",
                     agent_id="QualityAgent",
-                    status="completed" if qr.get("approved") else "blocked",
-                    severity="info" if qr.get("approved") else "warning",
+                    status="completed" if qr.get("approved") or qr.get("draft") else "blocked",
+                    severity="info" if qr.get("approved") or qr.get("draft") else "warning",
                     data={
                         "stage": "quality_gate",
                         "approved": qr.get("approved"),

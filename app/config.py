@@ -28,6 +28,8 @@ class Settings(BaseSettings):
 
     elevenlabs_api_key: str | None = None
     elevenlabs_voice_id: str | None = None
+    # Free built-in narration on Windows when no voice API is configured; leave empty to disable.
+    windows_tts_voice: str = "Microsoft Zira Desktop"
 
     image_provider: str = "auto"
     openai_image_model: str = "gpt-image-1"

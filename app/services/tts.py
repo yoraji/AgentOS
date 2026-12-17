@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import math
 import shutil
 import subprocess
@@ -13,6 +14,9 @@ import imageio_ffmpeg
 
 from app.config import Settings, get_settings
 from app.schemas import Storyboard
+from app.services import speech
+
+logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
 SCENE_PAUSE_SECONDS = 0.45
@@ -45,8 +49,26 @@ class TTSService:
             return await self._synthesize_elevenlabs(storyboard, work_dir, reuse)
         if self.settings.openai_api_key:
             return await self._synthesize_openai(storyboard, work_dir, reuse)
+        if self.settings.windows_tts_voice and await asyncio.to_thread(speech.available):
+            try:
+                return await asyncio.to_thread(self._synthesize_windows, storyboard, work_dir, reuse)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                logger.warning("Windows voice failed, so the video will have no narration: %s", exc)
         # CPU-bound synthesis runs off the event loop so it overlaps with image generation.
         return await asyncio.to_thread(self._synthesize_offline, storyboard, work_dir, reuse)
+
+    def _synthesize_windows(self, storyboard: Storyboard, work_dir: Path, reuse: dict[int, Path] | None) -> TTSResult:
+        scene_wavs = [work_dir / f"scene_{idx}.wav" for idx in range(len(storyboard.scenes))]
+        reused = [idx for idx, dst in enumerate(scene_wavs) if self._try_reuse(reuse, idx, dst)]
+        pending = [idx for idx in range(len(scene_wavs)) if idx not in reused]
+        if pending:
+            raw = [work_dir / f"scene_{idx}_raw.wav" for idx in pending]
+            speech.synthesize(
+                [storyboard.scenes[idx].narration for idx in pending], raw, voice=self.settings.windows_tts_voice
+            )
+            for idx, path in zip(pending, raw, strict=True):
+                self._normalize_to_wav(path, scene_wavs[idx])
+        return self._assemble_scenes(scene_wavs, work_dir / "voiceover.wav", "windows_sapi", reused)
 
     async def _synthesize_elevenlabs(
         self,

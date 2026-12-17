@@ -14,6 +14,9 @@ from app.agent.react.state import ReActDecision
 from app.agent.reference_sources import (
     build_reference_brief,
     extract_reference_claims,
+    filter_references,
+    finding_strength,
+    is_on_topic,
     is_arxiv_task,
     match_evergreen,
     query_openalex,
@@ -72,13 +75,15 @@ def _split_sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if len(p.strip()) > 25]
 
 
-async def _query_arxiv(search_query: str | None, id_list: str | None, max_results: int) -> list[dict[str, Any]]:
+async def _query_arxiv(
+    search_query: str | None, id_list: str | None, max_results: int, sort_by: str = "submittedDate"
+) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"max_results": max_results}
     if id_list:
         params["id_list"] = id_list
     else:
         params["search_query"] = search_query
-        params["sortBy"] = "submittedDate"
+        params["sortBy"] = sort_by
         params["sortOrder"] = "descending"
 
     headers = {"User-Agent": "AgentOs-ResearchAgent/1.0 (educational content research)"}
@@ -136,11 +141,16 @@ async def search_arxiv(args: dict[str, Any], state: ReActState) -> dict[str, Any
     else:
         search_query = "cat:cs.AI AND (all:agent OR all:reasoning OR all:multimodal)"
 
-    papers = await _query_arxiv(search_query, None, args["max_results"])
+    # Newest-first only suits requests for news; otherwise it buries the papers that matter.
+    wants_news = any(w in state.task.lower() for w in ("recent", "latest", "new ", "news"))
+    order = {} if wants_news else {"sort_by": "relevance"}
+    papers = await _query_arxiv(search_query, None, args["max_results"], **order)
     if not papers and keywords:
         await asyncio.sleep(1.5)
-        papers = await _query_arxiv(f"cat:cs.AI AND all:{keywords[0]}", None, args["max_results"])
-    if not papers:
+        papers = await _query_arxiv(f"cat:cs.AI AND all:{keywords[0]}", None, args["max_results"], **order)
+    if keywords:
+        papers = [p for p in papers if is_on_topic(state.task, p["title"], p["abstract"])]
+    elif not papers:
         await asyncio.sleep(1.5)
         papers = await _query_arxiv("cat:cs.AI AND (all:agent OR all:reasoning)", None, args["max_results"])
 
@@ -183,7 +193,8 @@ def _extract_from_abstract(paper: dict[str, Any]) -> dict[str, Any]:
 
     claims: list[dict[str, str]] = []
     limitations: list[str] = []
-    for sentence in sentences:
+    # Results first, then what was built; abstract order otherwise.
+    for sentence in sorted(sentences, key=finding_strength, reverse=True):
         low = sentence.lower()
         is_contribution = any(m in low for m in contribution_markers)
         if is_contribution and len(claims) < 3:
@@ -235,9 +246,12 @@ async def extract_claims(args: dict[str, Any], state: ReActState) -> dict[str, A
 
 async def search_references(args: dict[str, Any], state: ReActState) -> dict[str, Any]:
     evergreen = match_evergreen(state.task)
-    query = evergreen["query"] if evergreen and evergreen.get("query") else args["query"]
+    query = args["query"]
+    if evergreen:
+        query = evergreen.get("query") or evergreen.get("arxiv_query") or query
     refs: list[dict[str, Any]] = []
-    related_task = query_openalex(query, None, args["max_results"])
+    # Ask for extra results: off-topic and uncited ones are dropped below.
+    related_task = query_openalex(query, None, args["max_results"] * 3)
     if evergreen and evergreen.get("doi"):
         # Pinned DOI lookup and related search are independent: run them concurrently.
         # A failed pinned lookup must not discard the related-search results.
@@ -255,15 +269,15 @@ async def search_references(args: dict[str, Any], state: ReActState) -> dict[str
         related = await related_task
     seen = {r["reference_id"] for r in refs}
     refs.extend(r for r in related if r["reference_id"] not in seen)
-    refs = refs[: args["max_results"]]
+    refs = filter_references(state.task, refs)[: args["max_results"]]
     if not refs and query != args["query"]:
         await asyncio.sleep(0.4)
-        refs = await query_openalex(args["query"], None, args["max_results"])
+        refs = filter_references(state.task, await query_openalex(args["query"], None, args["max_results"]))
     if not refs:
         simpler = " ".join(re.findall(r"[a-zA-Z]{4,}", args["query"])[:2])
         if simpler:
             await asyncio.sleep(0.4)
-            refs = await query_openalex(simpler, None, args["max_results"])
+            refs = filter_references(state.task, await query_openalex(simpler, None, args["max_results"]))
     state.artifacts["references"] = refs
     state.artifacts["reference_query"] = query
     if not refs:
@@ -413,7 +427,7 @@ class ResearchOfflinePolicy:
             return ReActDecision(
                 thought="The search returned no usable papers, so I must broaden the query.",
                 action="search_arxiv",
-                arguments={"query": "recent AI agent reasoning", "max_results": 5},
+                arguments={"query": " ".join(re.findall(r"[a-zA-Z]{5,}", state.task)[-2:]) or "AI agent", "max_results": 6},
             )
 
         fetched = state.artifacts.setdefault("fetched", {})
@@ -559,6 +573,7 @@ class ResearchOfflinePolicy:
                 score += 1.0
         if "cited_by_count" in paper:
             score += min(2.0, paper["cited_by_count"] / 200.0)
+            score += 2.0 if any(finding_strength(s) > 0 for s in _split_sentences(paper["abstract"])) else 0.0
         if paper.get("is_canonical"):
             score += 6.0
         if prefer_verified:
@@ -794,7 +809,10 @@ class ResearchAgent:
             brief = ResearchBrief.model_validate(state.artifacts.get("final") or {})
         except Exception:
             if is_arxiv_task(state.task):
-                brief = build_brief_from_state(state)
+                try:
+                    brief = build_brief_from_state(state)
+                except ValueError as exc:
+                    raise RuntimeError(f"Research found no arXiv paper about {state.task!r}.") from exc
             else:
                 try:
                     brief = build_reference_brief(state.task, state)

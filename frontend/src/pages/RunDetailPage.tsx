@@ -190,7 +190,7 @@ export function RunDetailPage() {
               <h2 className="card-title" style={{ marginBottom: 12 }}>Pre-production quality gate</h2>
               {latestQuality ? (
                 <div className="kv-grid">
-                  <span className="kv-key">Decision</span><span className="kv-val"><StatusBadge status={latestQuality.approved ? 'approved' : 'blocked'} label={latestQuality.approved ? 'Approved' : 'Blocked'} /></span>
+                  <span className="kv-key">Decision</span><span className="kv-val"><StatusBadge status={latestQuality.approved ? 'approved' : latestQuality.draft ? 'draft' : 'blocked'} label={latestQuality.approved ? 'Approved' : latestQuality.draft ? 'Draft' : 'Blocked'} /></span>
                   <span className="kv-key">Fact check</span><span className="kv-val"><ScoreBadge score={latestQuality.fact_check_score} /></span>
                   <span className="kv-key">Originality</span><span className="kv-val"><ScoreBadge score={latestQuality.originality_score} /></span>
                   <span className="kv-key">Script score</span><span className="kv-val"><ScoreBadge score={latestQuality.script_score} /></span>
@@ -296,7 +296,7 @@ export function RunDetailPage() {
             <div className="card" key={idx}>
               <div className="card-header">
                 <h2 className="card-title">Attempt {idx + 1} · {qr.file}</h2>
-                <StatusBadge status={qr.approved ? 'approved' : 'blocked'} label={qr.approved ? 'Approved' : 'Blocked'} />
+                <StatusBadge status={qr.approved ? 'approved' : qr.draft ? 'draft' : 'blocked'} label={qr.approved ? 'Approved' : qr.draft ? 'Draft' : 'Blocked'} />
               </div>
               <div className="row" style={{ marginBottom: 10 }}>
                 <span>Fact: <ScoreBadge score={qr.fact_check_score} /></span>

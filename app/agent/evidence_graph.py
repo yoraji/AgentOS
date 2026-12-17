@@ -379,6 +379,26 @@ class EvidenceGraph:
             reason=best_reason,
         )
 
+    def record_statement(self, sentence: str, beat_type: str, supported: bool, source_url: str | None) -> None:
+        """Store a verdict reached by the AI fact-checker so metrics and the UI reflect it."""
+        stmt_id = f"stmt:{len(self._statement_support)}"
+        self.add_node(
+            EvidenceNode(
+                id=stmt_id,
+                node_type=EvidenceNodeType.STATEMENT,
+                text=sentence,
+                metadata={"beat_type": beat_type, "supported": supported, "checked_by": "ai_fact_checker"},
+            )
+        )
+        self._statement_support[stmt_id] = 1.0 if supported else 0.0
+        self._statement_urls[stmt_id] = {source_url} if source_url else set()
+        source = next(
+            (n for n in self.data.nodes.values() if n.node_type == EvidenceNodeType.SOURCE and n.source_url == source_url),
+            None,
+        )
+        if supported and source_url and source:
+            self.add_edge(source.id, stmt_id, EvidenceRelation.SUPPORTS, 1.0, source.text[:200])
+
     def refresh_metrics(self) -> EvidenceMetrics:
         claims = [n for n in self.data.nodes.values() if n.node_type == EvidenceNodeType.CLAIM]
         limitations = [n for n in self.data.nodes.values() if n.node_type == EvidenceNodeType.LIMITATION]

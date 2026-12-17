@@ -17,6 +17,8 @@ const STATUS_TONES: Record<string, Tone> = {
   pending: 'warning',
   waiting_for_approval: 'warning',
   pending_human_approval: 'warning',
+  draft: 'warning',
+  draft_needs_review: 'warning',
   pending_evaluation: 'warning',
   improvement_required: 'warning',
   needs_more_evidence: 'warning',

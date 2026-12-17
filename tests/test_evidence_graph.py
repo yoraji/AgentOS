@@ -167,7 +167,7 @@ class EvidenceGraphTests(unittest.TestCase):
                     hashtags=["#AI", "#Research", "#Tech"],
                 )
                 hook = LessonBeat(beat_type=LessonBeatType.HOOK, narration="Can AI agents really reason across multiple images?", caption="Multi-image reasoning?", visual_prompt="anime mentor with glowing scroll", diagram_label="AI RESEARCH", duration_seconds=4.0)
-                expl = LessonBeat(beat_type=LessonBeatType.EXPLANATION, narration="We introduce MI-MMSearch, a benchmark of 339 questions spanning 1-image and 3-image settings to test multimodal search agents.", caption="339-question benchmark", visual_prompt="anime mentor unrolling glowing scroll", diagram_label="BENCHMARK", duration_seconds=12.0)
+                expl = LessonBeat(beat_type=LessonBeatType.EXPLANATION, narration="Researchers introduce MI-MMSearch, a benchmark of 339 questions spanning 1-image and 3-image settings to test multimodal search agents.", caption="339-question benchmark", visual_prompt="anime mentor unrolling glowing scroll", diagram_label="BENCHMARK", duration_seconds=12.0)
                 bad_expl = expl.model_copy(update={"narration": "Multimodal agents perfectly solve all tasks with 99.9% accuracy."})
                 example = LessonBeat(beat_type=LessonBeatType.EXAMPLE, narration="Evaluations reveal significant performance degradation as image cardinality increases across multi-image search tasks, exposing failures in cross-image grounding and planning.", caption="Performance drops with more images", visual_prompt="anime scroll dissolving into embers", diagram_label="LIMITATION", duration_seconds=12.0)
                 takeaway = LessonBeat(beat_type=LessonBeatType.TAKEAWAY, narration="Test AI agents on your own multi-image tasks before trusting a demo.", caption="Test AI yourself", visual_prompt="anime mentor offering glowing page", diagram_label="KEY TAKEAWAY", duration_seconds=6.0)
@@ -180,8 +180,9 @@ class EvidenceGraphTests(unittest.TestCase):
 
                 self.assertIsNotNone(good_report.evidence_metrics)
                 self.assertIsNotNone(good_report.evidence_graph)
-                self.assertTrue(good_report.approved)
-                self.assertFalse(bad_report.approved)
+                self.assertTrue(good_report.draft, msg=good_report.issues)
+                self.assertFalse(good_report.approved)  # Word overlap alone must never approve.
+                self.assertFalse(bad_report.approved or bad_report.draft)
                 self.assertGreater(bad_report.evidence_metrics.unsupported_rate, 0.0)
 
         asyncio.run(run())

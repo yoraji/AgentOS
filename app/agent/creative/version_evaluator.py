@@ -59,7 +59,7 @@ class VersionEvaluator:
         if "unsupported_claim" in candidate_eval.critical_issues and "unsupported_claim" not in base_eval.critical_issues:
             factual_ok = False
             regressions.append("Factual veto: candidate introduced unsupported claims")
-        if candidate_quality is not None and not candidate_quality.approved and "unsupported_claim" not in base_eval.critical_issues:
+        if candidate_quality is not None and not (candidate_quality.approved or candidate_quality.draft) and "unsupported_claim" not in base_eval.critical_issues:
             factual_ok = False
             regressions.append(f"Factual veto: QualityAgent rejected candidate script ({candidate_quality.issues[:2]})")
         base_unsupported = set(base_eval.factual_integrity.get("unsupported_sentences", []))
