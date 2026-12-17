@@ -212,7 +212,7 @@ class ResearchFallbackRegressionTests(unittest.TestCase):
                 raise RuntimeError("OpenAlex work lookup timeout")
             return [OPENALEX_WORK]
 
-        with tempfile.TemporaryDirectory() as tmp, patch("app.agent.reference_sources.query_openalex", side_effect=fake_openalex):
+        with tempfile.TemporaryDirectory() as tmp, patch("app.agent.research_agent.query_openalex", side_effect=fake_openalex):
             res = asyncio.run(
                 ResearchAgent(Settings(openai_api_key=None, output_dir=Path(tmp))).run(
                     "Why do we procrastinate on things that matter?", max_iterations=6

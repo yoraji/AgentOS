@@ -2,7 +2,7 @@
 
 **Date:** December 12, 2026
 **Project:** AgentOs 3.0 — Audience Growth Intelligence & ReAct Multi-Agent TikTok Content Platform
-**Status:** Core 3.0 pipeline + Audience Growth Intelligence verified; 3.1 Evaluation Engine Phase 1 implemented and audited (see **Section 14** for current implementation status and test results; earlier sections are historical session logs).
+**Status:** Core 3.0 pipeline + Audience Growth Intelligence verified; 3.1 Evaluation Engine **Phases 1–2 implemented** — runnable offline MP4 evaluation via `python -m app.cli --evaluate-video <path>` (see **Section 15** for current status; agent docs in `docs/agents/`, API design in `docs/API_DESIGN.md`). Earlier sections are historical session logs.
 
 ---
 
@@ -570,4 +570,75 @@ Computed normalized properties: `shares_per_1k`, `saves_per_1k`, `follows_per_1k
 - `.venv/bin/python -m unittest discover -s tests -v` → **111/111 OK** (29 original core + 28 creative + 45 Phase 1 + 9 audit regression tests).
 - Real-media checks: `output/20261212-234921-.../final.mp4` (4 scenes, ambient pad only, frozen tails) and `output/20261212-233041-.../final.mp4` (5 scenes, 22.5s frozen tails, `overall=6.65`, `NEEDS_REVISION`).
 - FastAPI offline checks: `/health` (200), `/api/v1/audience/assess` (200), `/api/v1/analytics/import` (404 missing, 400 bad extension), `/api/v1/experiments/{id}/evaluate` (404 unknown).
-- Remaining incomplete items: ASR `.transcribe()` not yet wired; `CreativeCritic` not yet emitting 12-dim `EvaluationFinding`s; post-render `VerificationCriterion` auto-check pending; `IndependentAIAuditor`, `EvaluationAggregator`, `EvaluationMemory`, benchmark dataset, and CLI/API/orchestrator wiring not yet implemented. FastAPI has no authentication (localhost use only).
+- Remaining incomplete items (as of Section 14 audit; ASR + CLI evaluation addressed in Section 15): post-render `VerificationCriterion` auto-check pending; `IndependentAIAuditor`, `EvaluationAggregator`, `EvaluationMemory`, benchmark dataset, and API/orchestrator wiring not yet implemented. FastAPI has no authentication (localhost use only).
+
+---
+
+## 15. AgentOs 3.1 — Phase 2: Runnable Evidence-Based Video Evaluation Engine (December 14, 2026)
+
+### Objective achieved
+
+Connected the Phase 1 contracts into a working offline execution path on real MP4 files:
+
+```text
+EvaluationContextBuilder → VideoAnalyzer (frames, scenes, frozen ROI, blanks, repeats, audio, ASR, captions, optional VLM)
+  → EvidenceObservation records → 12-dimension EvaluationReport → evaluate_gate → CLI output + atomic JSON report
+```
+
+### Changed / added files
+
+- **Added:** `app/agent/creative/context_builder.py` (`EvaluationContextBuilder`), `app/agent/creative/evidence.py` (`build_evidence_observations`), `app/agent/creative/evaluator.py` (`EvaluationEngine`), `tests/test_evaluation_engine.py` (16 tests).
+- **Extended:** `app/agent/creative/contracts.py` (`FindingState`, `EvaluationFinding.limitations`, `EvaluationContext` media/scene/caption/missing-info fields, `EvaluationReport.capabilities_unavailable`), `app/agent/creative/models.py` (`TranscriptSegment`, `TranscriptResult`, `CaptionCheck`), `app/agent/creative/video_analyzer.py` (real ASR invocation with timestamp validation, caption reading-speed/safe-zone/timing checks, invalid-stream guard), `app/agent/creative/gates.py` (validated creative defects surface as `improvement_required` before optional-evidence gaps, while clean incomplete runs stay `needs_more_evidence`), `app/agent/creative/rubric.py` (semantic required observation kinds), `app/agent/creative/critic.py` (substantive closing takeaways no longer misclassified as CTA-only), `app/agent/creative/__init__.py`, `app/cli.py` (`--evaluate-video`, `--report-out`, `--evaluation-profile`, `--require-narration`, exit codes `0–4`).
+- **Documentation:** `docs/agents/*.md` (all agents + index), `docs/API_DESIGN.md`, `ARCHITECTURE.md` §0, `.env.example`.
+
+### Architecture decisions
+
+1. **Extend, don't replace:** `EvaluationEngine` reuses `VideoAnalyzer` and `CreativeCritic` heuristic signals, mapping them into the 12 approved dimensions and attaching exact `EvidenceObservation` IDs by scene/time/kind.
+2. **Explicit per-dimension state:** `evaluated`, `insufficient_evidence`, `not_evaluated`, `evaluation_error`. Without VLM/LLM, `visual_relevance` and `emotional_engagement` abstain (`score=None`) rather than receiving arbitrary heuristic scores; without speech/ASR, `narration_quality` abstains; without captions metadata, `caption_quality` abstains; without `EvidenceGraph`/`ResearchBrief`, `factual_reliability` abstains.
+3. **Honest caption consistency:** verbatim token overlap is measured, but paraphrased editorial captions are **not** flagged as major mismatches on low word overlap alone. Deterministic caption weaknesses are limited to >12 words, reading speed >20 chars/s (or >200 wpm), safe-zone violations on rendered glyph bounds, dead speech windows, and cross-scene timing drift. Full script-vs-transcript token F1 detects off-script voiceovers.
+4. **Read-only input handling:** CLI evaluation writes analysis keyframes to a temporary directory and saves reports atomically to `output/evaluations/` (or `--report-out`), never mutating the source video directory.
+5. **Reproducibility:** saved JSON validates back into `EvaluationReport`; calling `evaluate_gate(restored)` reproduces the identical `GateDecision`.
+
+### Representative video results (saved under `output/evaluations/phase2_samples/`)
+
+| Example | Mode | Creative / Factual / Technical | Gate decision (exit) | What was detected / not detected |
+|---|---|---|---|---|
+| **1. Good-quality synthetic** (`01_good`) | Offline CLI | `8.78 / None / 10.0` | `needs_more_evidence` (`2`) | Distinct moving scenes, clean audio signal, safe captions (9.5). Abstained on `visual_relevance`, `emotional_engagement`, `narration_quality` (no VLM/ASR) and `factual_reliability` until brief added. |
+| **1b. Good-quality + brief** | Python + mock ASR & VLM | `8.67 / 10.0 / 10.0` | `evaluation_passed` (`0`, still `pending_human_approval`) | All 12 dimensions evaluated (creative dims 7.2–9.2); ASR verified spoken script; VLM confirmed scene relevance (8.0–9.0). |
+| **2. Frozen/repetitive real AgentOS run** (`20261212-234921` habit video) | Offline CLI | `7.35 / 10.0 / 8.02` | `improvement_required` (`1`) | Caught real defects missed pre-render: **12.5s of frozen tails** (4.0s, 5.0s, 3.5s → `pacing=3.08`), **scene 3 near-identical to scene 0** (similarity `0.990` → `visual_variety=4.73`), ambient pad only (`audio_quality=5.0`). Caption glyphs verified inside safe zone (`9.5`). |
+| **3. Narration/visual mismatch synthetic** (`03_mismatch`) | Offline CLI | `8.78 / None / 10.0` | `needs_more_evidence` (`2`) | **Cannot detect semantic visual mismatch offline**; `visual_relevance` and `narration_quality` abstain honestly. |
+| **3b. Mismatch + off-script speech & unrelated visuals** | Python + mock ASR & VLM | `7.01 / None / 10.0` | `improvement_required` (`1`) | `visual_relevance=1.50` (VLM relevance 1.0–2.0), `narration_quality=5.70` (spoken transcript diverged from script, token F1=`0.04`). Paraphrased captions not falsely penalized (`caption_quality=9.5` with explicit limitation). |
+
+### Tests & known limitations
+
+- New Phase 2 tests: **16** in `tests/test_evaluation_engine.py` (valid/invalid/missing/remote MP4, missing & successful ASR, invalid ASR timestamps, missing captions, reading speed, timing drift, paraphrase handling, frozen/repeated scenes, insufficient evidence, black-opening & EvidenceGraph blocking, semantic mismatch offline vs. VLM, serialization round-trip, CLI subprocess exit codes).
+- Full suite result: see completion summary below (127 tests).
+- **Known limitations:** no pixel OCR for external burned-in captions; speech presence uses a deterministic band/modulation heuristic; ASR/VLM require an OpenAI-compatible endpoint (none configured by default); prosody/voice naturalness and viewer emotion are not scored offline; independent auditor, autonomous revision verification, creative memory, benchmark calibration, and FastAPI evaluation routes remain unimplemented.
+
+---
+
+## 16. AgentOS Control Center — Operational Browser Interface (December 14, 2026)
+
+### Objective achieved
+
+Built a complete, authenticated browser-based operational command center for AgentOS, served directly by FastAPI and launched with a single command:
+
+```bash
+.venv/bin/python -m app.cli --control-center
+```
+
+- **Web UI:** `http://127.0.0.1:8000` (React 18 + TypeScript + Vite SPA in `frontend/`, compiled to `frontend/dist/` and served by FastAPI; opens the default browser after `/health` passes).
+- **Architecture & setup docs:** `docs/control-center/ARCHITECTURE.md`, `docs/control-center/SETUP.md`, `docs/control-center/ENGINEERING_REPORT.md`, and `docs/API_DESIGN.md` §6.
+
+### What was added
+
+- **Backend (`app/control_center/`, `app/api/control_center.py`):** Pydantic v2 contracts, Bearer token auth (`output/.control_center_token`, `0600`), recursive secret redaction, path-confined artifact streaming, rate limiting, SQLite WAL control-plane store (`output/control_center.db`: runs, ordered events, approvals, evaluations, logs, index metadata), read-only historical artifact indexer, background `RunService` with cooperative cancellation, fetch-stream SSE with `Last-Event-ID` replay and heartbeat-safe queues, `EvaluationService`, `ApprovalService` (writes `approval.json`), `AgentRegistry` (live tool schemas + stats), and `SystemService`.
+- **Core hooks (backward-compatible, default `None`):** `ReActEngine`, `ResearchAgent.run`, and `ContentOrchestrator.run` accept optional `on_event` and `cancel_check` callbacks; `ContentOrchestrator.run` accepts a pre-allocated `run_id`.
+- **Legacy API hardening:** all `/api/v1/*` routes require Bearer auth; `/analytics/import` confined to `output/` and `imports/` (plus bounded `POST /analytics/upload`); `/lessons/character` defaults `force=false`.
+- **Frontend (`frontend/src/`):** dark-first charcoal/graphite design system with violet accents; all 12 navigation modules (Command Center, Agents, Runs + live Run Inspector, Creative Studio with side-by-side version comparison, Evaluation Center with 12-dimension states and timestamp-to-video seeking, Improvement Center, Approvals with mandatory confirmation, Research & Evidence with interactive SVG EvidenceGraph, Audience Intelligence, System Administration) plus explicit **Unavailable** pages for the unimplemented Independent AI Auditor and Creative Memory.
+
+### Verification
+
+- **Backend Control Center tests:** `tests/test_control_center.py` — **19/19 OK** (auth, redaction, path traversal, indexing, filtering, SSE replay + heartbeat survival, cooperative cancellation, approval confirmation & DB-rebuild durability, legacy import confinement, async launcher, restart recovery).
+- **Frontend tests:** `frontend/src/test/app.test.tsx` — **13/13 OK** (Vitest + Testing Library); production build `npm run build` passes with zero warnings.
+- **Live HTTP end-to-end:** indexed 24 real runs in 0.86s warm / 3.5s cold; executed real pipeline runs over HTTP while consuming **34 live SSE events**; verified rendered 1080×1920 MP4 streaming, 12-dimension evaluation reports (including EvidenceGraph auto-blocking an unverified numeric claim and frozen-tail weaknesses), and human approval decisions updating run state and ordered history.

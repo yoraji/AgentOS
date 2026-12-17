@@ -1,7 +1,7 @@
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ObservationSource(str, Enum):
@@ -120,6 +120,47 @@ class FrameInterpretation(BaseModel):
     source: ObservationSource = ObservationSource.MODEL
 
 
+class TranscriptSegment(BaseModel):
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(ge=0.0)
+    text: str = Field(min_length=1)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _check_order(self) -> "TranscriptSegment":
+        if self.end_seconds < self.start_seconds:
+            raise ValueError("Transcript segment end_seconds must be >= start_seconds")
+        return self
+
+
+class TranscriptResult(BaseModel):
+    text: str = ""
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+    language: str | None = None
+    provider: str = "unknown"
+    dropped_segments: int = Field(default=0, ge=0)
+    source: ObservationSource = ObservationSource.MODEL
+
+
+class CaptionCheck(BaseModel):
+    scene_index: int = Field(ge=0)
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(ge=0.0)
+    text: str = ""
+    word_count: int = Field(default=0, ge=0)
+    char_count: int = Field(default=0, ge=0)
+    words_per_minute: float | None = Field(default=None, ge=0.0)
+    chars_per_second: float | None = Field(default=None, ge=0.0)
+    reading_speed_ok: bool | None = None
+    length_ok: bool | None = None
+    safe_zone_ok: bool | None = None
+    safe_zone_source: str = "unavailable"
+    transcript_overlap: float | None = Field(default=None, ge=0.0, le=1.0)
+    full_transcript_overlap: float | None = Field(default=None, ge=0.0, le=1.0)
+    speech_in_window_seconds: float | None = Field(default=None, ge=0.0)
+    issues: list[str] = Field(default_factory=list)
+
+
 class VideoAnalysisReport(BaseModel):
     analysis_id: str
     video_id: str
@@ -142,6 +183,8 @@ class VideoAnalysisReport(BaseModel):
     opening_luma: float | None = Field(default=None, ge=0.0, le=255.0)
     opening_center_diff: float | None = Field(default=None, ge=0.0)
     audio: AudioAnalysis
+    transcript: TranscriptResult | None = None
+    captions: list[CaptionCheck] = Field(default_factory=list)
     frame_interpretations: list[FrameInterpretation] = Field(default_factory=list)
     source: ObservationSource = ObservationSource.DETERMINISTIC
     created_at: str

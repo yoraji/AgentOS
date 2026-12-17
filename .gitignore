@@ -1,4 +1,6 @@
 .venv/
+.venv-win/
+.tools/
 __pycache__/
 *.pyc
 .env
@@ -6,3 +8,8 @@ output/*
 !output/.gitkeep
 assets/character/*.png
 !assets/character/.gitkeep
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+imports/

@@ -53,6 +53,7 @@ from app.agent.creative.contracts import (
     EvaluatorReliabilityReport,
     EvaluatorRunRecord,
     EvidenceObservation,
+    FindingState,
     HumanReview,
     ImprovementHypothesis,
     ImprovementPlan,
@@ -66,6 +67,9 @@ from app.agent.creative.contracts import (
     VerificationOperator,
 )
 from app.agent.creative.gates import GateConfig, GateDecision, apply_gate_decision, evaluate_gate
+from app.agent.creative.context_builder import EvaluationBundle, EvaluationContextBuilder
+from app.agent.creative.evidence import EvidenceBundle, build_evidence_observations
+from app.agent.creative.evaluator import EvaluationEngine
 from app.agent.creative.reliability import EvaluatorReliabilityMonitor
 from app.agent.creative.rubric import (
     DEFAULT_RUBRIC,
@@ -128,6 +132,7 @@ __all__ = [
     "EvaluatorReliabilityReport",
     "EvaluatorRunRecord",
     "EvidenceObservation",
+    "FindingState",
     "HumanReview",
     "ImprovementHypothesis",
     "ImprovementPlan",
@@ -143,6 +148,11 @@ __all__ = [
     "GateDecision",
     "apply_gate_decision",
     "evaluate_gate",
+    "EvaluationBundle",
+    "EvaluationContextBuilder",
+    "EvidenceBundle",
+    "build_evidence_observations",
+    "EvaluationEngine",
     "EvaluatorReliabilityMonitor",
     "DEFAULT_RUBRIC",
     "LEGACY_DIMENSION_MAP",

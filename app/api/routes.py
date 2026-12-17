@@ -1,12 +1,12 @@
-from pathlib import Path
-
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.agent.audience_intelligence import AudienceIntelligence
 from app.agent.educator_agent import EducatorAgent
 from app.agent.performance_intelligence import PerformanceIntelligence
 from app.agent.research_agent import ResearchAgent
 from app.agent.topic_discovery import TopicDiscovery
+from app.control_center.container import get_container
+from app.control_center.security import ControlCenterError, resolve_import_path
 from app.schemas import (
     AnalyticsImportRequest,
     AudienceAssessRequest,
@@ -35,8 +35,14 @@ from app.services.pipeline import VideoPipeline
 router = APIRouter(prefix="/api/v1", tags=["agents"])
 
 
+def _rate_limit(request: Request, bucket: str) -> None:
+    container = get_container(request)
+    container.rate_limiter.check(f"{request.client.host if request.client else 'local'}:{bucket}")
+
+
 @router.post("/agents/run", response_model=OrchestrateResponse)
-async def run_pipeline(request: OrchestrateRequest) -> OrchestrateResponse:
+async def run_pipeline(http_request: Request, request: OrchestrateRequest) -> OrchestrateResponse:
+    _rate_limit(http_request, "agents_run")
     orchestrator = ContentOrchestrator()
     try:
         return await orchestrator.run(
@@ -76,13 +82,14 @@ async def assess_audience(request: AudienceAssessRequest) -> AudienceAssessment:
 
 
 @router.post("/analytics/import", tags=["growth"])
-async def import_analytics(request: AnalyticsImportRequest) -> dict[str, int | str]:
-    path = Path(request.path)
-    if not path.exists() or not path.is_file():
-        raise HTTPException(status_code=404, detail=f"Analytics file not found: {request.path}")
+async def import_analytics(http_request: Request, request: AnalyticsImportRequest) -> dict[str, int | str]:
+    container = get_container(http_request)
+    path = resolve_import_path(container.settings, request.path)
     try:
-        result = PerformanceIntelligence().import_file(path, link_runs=request.link_runs)
+        result = PerformanceIntelligence(container.settings).import_file(path, link_runs=request.link_runs)
         return {"status": "ok", **result}
+    except ControlCenterError:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Analytics import failed: {exc}") from exc
 
@@ -151,7 +158,9 @@ async def create_lesson_image(request: LessonCreateRequest) -> LessonImageRespon
 
 
 @router.post("/lessons/character")
-async def refresh_character(force: bool = True) -> dict[str, str]:
+async def refresh_character(http_request: Request, force: bool = False) -> dict[str, str]:
+    if force:
+        _rate_limit(http_request, "character_force")
     try:
         path = await CharacterService().ensure_character(force=force)
         return {"character_path": str(path.resolve())}
@@ -167,7 +176,8 @@ async def create_storyboard(request: VideoCreateRequest) -> Storyboard:
 
 
 @router.post("/videos", response_model=VideoCreateResponse, tags=["videos"])
-async def create_video(request: VideoCreateRequest) -> VideoCreateResponse:
+async def create_video(http_request: Request, request: VideoCreateRequest) -> VideoCreateResponse:
+    _rate_limit(http_request, "videos")
     pipeline = VideoPipeline()
     try:
         return await pipeline.generate(request.topic, request.target_duration_seconds)

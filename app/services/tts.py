@@ -1,8 +1,10 @@
+import asyncio
 import math
 import shutil
 import subprocess
 import wave
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +16,8 @@ from app.schemas import Storyboard
 
 SAMPLE_RATE = 24000
 SCENE_PAUSE_SECONDS = 0.45
+# Max concurrent remote TTS requests (bounded to stay under provider rate limits).
+TTS_CONCURRENCY = 4
 
 
 @dataclass
@@ -41,7 +45,8 @@ class TTSService:
             return await self._synthesize_elevenlabs(storyboard, work_dir, reuse)
         if self.settings.openai_api_key:
             return await self._synthesize_openai(storyboard, work_dir, reuse)
-        return self._synthesize_offline(storyboard, work_dir, reuse)
+        # CPU-bound synthesis runs off the event loop so it overlaps with image generation.
+        return await asyncio.to_thread(self._synthesize_offline, storyboard, work_dir, reuse)
 
     async def _synthesize_elevenlabs(
         self,
@@ -51,26 +56,15 @@ class TTSService:
     ) -> TTSResult:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{self.settings.elevenlabs_voice_id}"
         headers = {"xi-api-key": self.settings.elevenlabs_api_key or "", "Accept": "audio/mpeg"}
-        scene_wavs: list[Path] = []
-        reused: list[int] = []
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            for idx, scene in enumerate(storyboard.scenes):
-                dst = work_dir / f"scene_{idx}.wav"
-                if self._try_reuse(reuse, idx, dst):
-                    scene_wavs.append(dst)
-                    reused.append(idx)
-                    continue
-                payload = {
-                    "text": scene.narration,
-                    "model_id": "eleven_multilingual_v2",
-                    "voice_settings": {"stability": 0.75, "similarity_boost": 0.85, "speed": 0.95},
-                }
-                response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                raw_path = work_dir / f"scene_{idx}_raw.mp3"
-                raw_path.write_bytes(response.content)
-                scene_wavs.append(self._normalize_to_wav(raw_path, dst))
-        return self._assemble_scenes(scene_wavs, work_dir / "voiceover.wav", "elevenlabs", reused)
+
+        def payload(text: str) -> dict:
+            return {
+                "text": text,
+                "model_id": "eleven_multilingual_v2",
+                "voice_settings": {"stability": 0.75, "similarity_boost": 0.85, "speed": 0.95},
+            }
+
+        return await self._synthesize_remote(storyboard, work_dir, reuse, url, headers, payload, "mp3", "elevenlabs")
 
     async def _synthesize_openai(
         self,
@@ -80,28 +74,51 @@ class TTSService:
     ) -> TTSResult:
         url = f"{self.settings.openai_base_url}/audio/speech"
         headers = {"Authorization": f"Bearer {self.settings.openai_api_key}"}
-        scene_wavs: list[Path] = []
+
+        def payload(text: str) -> dict:
+            return {
+                "model": "tts-1",
+                "voice": self.settings.openai_tts_voice,
+                "input": text,
+                "response_format": "wav",
+                "speed": 0.95,
+            }
+
+        return await self._synthesize_remote(storyboard, work_dir, reuse, url, headers, payload, "wav", "openai")
+
+    async def _synthesize_remote(
+        self,
+        storyboard: Storyboard,
+        work_dir: Path,
+        reuse: dict[int, Path] | None,
+        url: str,
+        headers: dict[str, str],
+        payload: Callable[[str], dict],
+        raw_ext: str,
+        provider: str,
+    ) -> TTSResult:
+        """Synthesize all scenes concurrently (bounded) while preserving scene order."""
+        semaphore = asyncio.Semaphore(TTS_CONCURRENCY)
         reused: list[int] = []
+
         async with httpx.AsyncClient(timeout=90.0) as client:
-            for idx, scene in enumerate(storyboard.scenes):
+
+            async def one(idx: int, text: str) -> Path:
                 dst = work_dir / f"scene_{idx}.wav"
                 if self._try_reuse(reuse, idx, dst):
-                    scene_wavs.append(dst)
                     reused.append(idx)
-                    continue
-                payload = {
-                    "model": "tts-1",
-                    "voice": self.settings.openai_tts_voice,
-                    "input": scene.narration,
-                    "response_format": "wav",
-                    "speed": 0.95,
-                }
-                response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                raw_path = work_dir / f"scene_{idx}_raw.wav"
+                    return dst
+                async with semaphore:
+                    response = await client.post(url, json=payload(text), headers=headers)
+                    response.raise_for_status()
+                raw_path = work_dir / f"scene_{idx}_raw.{raw_ext}"
                 raw_path.write_bytes(response.content)
-                scene_wavs.append(self._normalize_to_wav(raw_path, dst))
-        return self._assemble_scenes(scene_wavs, work_dir / "voiceover.wav", "openai", reused)
+                return await asyncio.to_thread(self._normalize_to_wav, raw_path, dst)
+
+            scene_wavs = list(
+                await asyncio.gather(*(one(idx, scene.narration) for idx, scene in enumerate(storyboard.scenes)))
+            )
+        return self._assemble_scenes(scene_wavs, work_dir / "voiceover.wav", provider, sorted(reused))
 
     @staticmethod
     def _try_reuse(reuse: dict[int, Path] | None, idx: int, dst: Path) -> bool:

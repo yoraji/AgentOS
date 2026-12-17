@@ -1,13 +1,17 @@
 import argparse
 import asyncio
+import os
+import sys
+import tempfile
 from pathlib import Path
 
+from app.agent.creative import EvaluationDecisionState, EvaluationEngine, EvaluationReport
 from app.agent.educator_agent import EducatorAgent
 from app.agent.performance_intelligence import PerformanceIntelligence
 from app.agent.production_agent import ProductionAgent
 from app.agent.research_agent import ResearchAgent
 from app.agent.topic_discovery import TopicDiscovery, parse_trend_file
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.schemas import ContentPillar
 from app.services.character_service import CharacterService
 from app.services.lesson_pipeline import LessonPipeline
@@ -15,9 +19,88 @@ from app.services.orchestrator import ContentOrchestrator
 from app.services.pipeline import VideoPipeline
 
 
-async def main() -> None:
+EVALUATION_EXIT_CODES = {
+    EvaluationDecisionState.EVALUATION_PASSED: 0,
+    EvaluationDecisionState.IMPROVEMENT_REQUIRED: 1,
+    EvaluationDecisionState.NEEDS_MORE_EVIDENCE: 2,
+    EvaluationDecisionState.PENDING_HUMAN_APPROVAL: 2,
+    EvaluationDecisionState.BLOCKED_BY_QUALITY_GATE: 3,
+    EvaluationDecisionState.EVALUATION_FAILED: 4,
+    EvaluationDecisionState.PENDING_EVALUATION: 2,
+}
+
+
+async def _run_evaluate_video(settings: Settings, args: argparse.Namespace) -> int:
+    engine = EvaluationEngine(settings)
+    try:
+        with tempfile.TemporaryDirectory(prefix="agentos_eval_") as tmp:
+            report, decision = await engine.evaluate_video(
+                args.evaluate_video,
+                profile_id=args.evaluation_profile,
+                require_narration=args.require_narration,
+                work_dir=Path(tmp),
+            )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
+
+    if args.report_out:
+        out_path = Path(args.report_out).expanduser().resolve()
+        if out_path.exists() and out_path.is_dir():
+            print(f"ERROR: --report-out points to a directory: {out_path}", file=sys.stderr)
+            return 4
+    else:
+        out_path = (settings.output_dir / "evaluations" / f"{report.report_id}.json").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(report.model_dump_json(indent=2) + "\n")
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+    print(f"Evaluation report: {report.report_id} (schema {report.schema_version}, rubric {report.rubric_version}, profile {report.profile_id})")
+    print(f"Video: {report.video_id} | {report.duration_seconds:.2f}s | observations={len(report.observations)}")
+    ts = report.track_scores
+    print(
+        f"Track scores: creative={ts.creative_quality} | factual={ts.factual_integrity} | "
+        f"technical={ts.technical_correctness} | audience_hypothesis={ts.predicted_audience_potential} "
+        f"(not a virality prediction) | observed_audience={ts.observed_audience_performance}"
+    )
+    print("Dimensions:")
+    for f in report.findings:
+        score_str = f"{f.score:.2f}" if f.score is not None else "N/A"
+        print(f"  {f.dimension.value:24s} [{f.state.value:22s}] score={score_str:>5s} conf={f.confidence:.2f} evidence={len(f.observation_ids)}")
+        if f.abstention_reason:
+            print(f"      reason: {f.abstention_reason}")
+        for w in f.weaknesses[:3]:
+            loc = f"{w.start_seconds:.2f}s-{w.end_seconds:.2f}s" if w.start_seconds is not None and w.end_seconds is not None else "global"
+            print(f"      - [{w.severity.value}] ({loc}) {w.description}")
+    if report.critical_failures:
+        print("Critical failures:")
+        for cf in report.critical_failures:
+            print(f"  - {cf.code} ({cf.category.value}, verified_by={cf.verified_by.value}, blocks={cf.blocks_automatically}): {cf.description}")
+    if report.capabilities_unavailable:
+        print(f"Unavailable capabilities: {report.capabilities_unavailable}")
+    if report.missing_evidence:
+        print(f"Missing evidence kinds: {[k.value for k in report.missing_evidence]}")
+    print(f"Gate decision: {decision.decision_state.value} | publish_status={decision.publish_status} | requires_human_review={decision.requires_human_review}")
+    for reason in decision.reasons:
+        print(f"  * {reason}")
+    print(f"Saved JSON report: {out_path}")
+    return EVALUATION_EXIT_CODES[decision.decision_state]
+
+
+async def main() -> int:
     parser = argparse.ArgumentParser(description="AgentOs: ReAct research and Sensei AI content pipeline.")
     parser.add_argument("topic", nargs="?", help="Topic or research task, e.g. 'Why do we procrastinate on things that matter?'")
+    parser.add_argument("--evaluate-video", type=str, default=None, metavar="PATH", help="Evaluate a local MP4 video offline and write a 12-dimension EvaluationReport JSON")
+    parser.add_argument("--report-out", type=str, default=None, help="Optional output JSON path for --evaluate-video (default: output/evaluations/<report_id>.json)")
+    parser.add_argument("--evaluation-profile", type=str, default=None, help="Override rubric profile (psychology_discipline, ai_technology_future, science_discoveries, general_story)")
+    parser.add_argument("--require-narration", action="store_true", help="With --evaluate-video: treat missing spoken narration as a blocking technical failure")
     parser.add_argument("--duration", type=int, default=None, help="Target video duration in seconds (20/30/45/60; auto-recommended with --auto)")
     parser.add_argument("--level", default="beginner", help="Audience level (default: beginner)")
     parser.add_argument("--auto", action="store_true", help="Run Discovery -> Research (ReAct) -> Audience -> Script -> Quality -> Production")
@@ -39,10 +122,27 @@ async def main() -> None:
     parser.add_argument("--with-video", action="store_true", help="Also render the lesson as a narrated 9:16 MP4")
     parser.add_argument("--revisions", type=int, default=2, help="Max lesson self-revision passes (0-4)")
     parser.add_argument("--seed", type=int, default=None, help="Optional seed for reproducible offline generation")
+    parser.add_argument("--control-center", action="store_true", help="Start the AgentOS Control Center API + web UI and open it in the default browser")
+    parser.add_argument("--host", type=str, default=None, help="Control Center bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="Control Center bind port (default: 8000)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open a browser when starting --control-center")
     args = parser.parse_args()
 
     settings = get_settings()
     pillar = ContentPillar(args.pillar) if args.pillar else None
+
+    if args.control_center:
+        from app.control_center.launcher import run_control_center
+
+        return await run_control_center(
+            settings,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_browser,
+        )
+
+    if args.evaluate_video:
+        return await _run_evaluate_video(settings, args)
 
     if args.setup_character:
         path = await CharacterService(settings).ensure_character(force=True)
@@ -73,7 +173,7 @@ async def main() -> None:
         return
 
     if not args.topic and not args.discover:
-        parser.error("topic is required unless --setup-character, --discover, --import-analytics, or --performance-report is used")
+        parser.error("topic is required unless --control-center, --setup-character, --discover, --import-analytics, --performance-report, or --evaluate-video is used")
 
     duration = max(15, min(90, args.duration)) if args.duration else None
 
@@ -225,4 +325,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()) or 0)

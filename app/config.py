@@ -12,6 +12,20 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
     openai_tts_voice: str = "onyx"
 
+    # Text LLM provider: auto | anthropic | openai | offline
+    # auto -> Claude when ANTHROPIC_API_KEY is set, else OpenAI when OPENAI_API_KEY is set, else offline.
+    llm_provider: str = "auto"
+    anthropic_api_key: str | None = None
+    anthropic_model: str = "claude-opus-5-5"
+    # Claude effort: low | medium | high | xhigh | max (lower = faster/cheaper)
+    anthropic_effort: str = "medium"
+    llm_timeout_seconds: float = 120.0
+    llm_max_retries: int = 2
+
+    # Free key from https://help.openalex.org/api/authentication/ - without it, requests share a
+    # small per-IP daily budget and research fails with 429 once it is spent.
+    openalex_api_key: str | None = None
+
     elevenlabs_api_key: str | None = None
     elevenlabs_voice_id: str | None = None
 
@@ -22,6 +36,8 @@ class Settings(BaseSettings):
     pollinations_enhance: bool = False
     image_timeout_seconds: float = 45.0
     image_total_budget_seconds: float = 105.0
+    # Concurrent scene-image requests. Keep 1 for anonymous Pollinations (1 request/IP); 3-4 with OpenAI images.
+    image_concurrency: int = 1
 
     sensei_character_image: Path = Path("assets/character/sensei.png")
     output_dir: Path = Path("output")
@@ -43,6 +59,39 @@ class Settings(BaseSettings):
     creative_asr_model: str | None = None
     creative_policy_path: Path | None = None
     creative_auto_improve: bool = False
+
+    control_center_token: str | None = None
+    control_center_db_path: Path | None = None
+    control_center_host: str = "127.0.0.1"
+    control_center_port: int = 8000
+    control_center_max_body_bytes: int = 1_048_576
+    control_center_rate_limit_per_minute: int = 30
+
+    @property
+    def active_llm_provider(self) -> str | None:
+        """Resolved text-LLM provider ("anthropic" | "openai") or None when running offline."""
+        choice = (self.llm_provider or "auto").strip().lower()
+        if choice == "anthropic":
+            # Explicit opt-in: the SDK may also resolve credentials from ANTHROPIC_AUTH_TOKEN or an `ant auth` profile.
+            return "anthropic"
+        if choice == "openai":
+            return "openai" if self.openai_api_key else None
+        if choice == "offline":
+            return None
+        if self.anthropic_api_key:
+            return "anthropic"
+        if self.openai_api_key:
+            return "openai"
+        return None
+
+    @property
+    def active_llm_model(self) -> str | None:
+        provider = self.active_llm_provider
+        if provider == "anthropic":
+            return self.anthropic_model
+        if provider == "openai":
+            return self.openai_model
+        return None
 
 
 @lru_cache

@@ -2,11 +2,13 @@ import asyncio
 import json
 import re
 from datetime import datetime, timezone
+from typing import Any
 
 from app.agent.audience_intelligence import AudienceIntelligence
 from app.agent.performance_intelligence import PerformanceIntelligence
 from app.agent.production_agent import ProductionAgent
 from app.agent.quality_agent import QualityAgent
+from app.agent.react.engine import CancelCheck, ExecutionCancelledError, ReActEventCallback
 from app.agent.research_agent import ResearchAgent
 from app.agent.script_agent import ScriptAgent
 from app.agent.topic_discovery import TopicDiscovery
@@ -25,6 +27,20 @@ class ContentOrchestrator:
         self.discovery = TopicDiscovery(self.settings)
         self.performance = PerformanceIntelligence(self.settings)
 
+    @staticmethod
+    def _emit(on_event: ReActEventCallback | None, event_type: str, data: dict[str, Any]) -> None:
+        if on_event is None:
+            return
+        try:
+            on_event(event_type, data)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _check_cancel(cancel_check: CancelCheck | None, stage: str) -> None:
+        if cancel_check is not None and cancel_check():
+            raise ExecutionCancelledError(f"Pipeline cancelled cooperatively before {stage}")
+
     async def run(
         self,
         task: str | None = None,
@@ -36,10 +52,15 @@ class ContentOrchestrator:
         pillar: ContentPillar | None = None,
         use_feedback: bool = True,
         discover_topic: bool = False,
+        run_id: str | None = None,
+        on_event: ReActEventCallback | None = None,
+        cancel_check: CancelCheck | None = None,
     ) -> OrchestrateResponse:
+        self._check_cancel(cancel_check, "topic_discovery")
         feedback = self.performance.feedback_context() if use_feedback else None
         selected_candidate: TopicCandidate | None = None
         if discover_topic or not task:
+            self._emit(on_event, "run.stage_started", {"stage": "topic_discovery", "agent_name": "TopicDiscovery"})
             candidates = await self.discovery.discover(
                 pillar=pillar,
                 limit=1,
@@ -52,20 +73,46 @@ class ContentOrchestrator:
             selected_candidate = candidates[0]
             task = selected_candidate.topic
             pillar = selected_candidate.pillar
+            self._emit(
+                on_event,
+                "run.stage_completed",
+                {"stage": "topic_discovery", "agent_name": "TopicDiscovery", "topic": task, "pillar": str(pillar)},
+            )
 
         assert task is not None
         slug = re.sub(r"[^a-z0-9]+", "-", task.lower()).strip("-")[:34] or "research"
-        run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-pipeline-{slug}"
-        work_dir = self.settings.output_dir / run_id
+        resolved_run_id = run_id or f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-pipeline-{slug}"
+        work_dir = self.settings.output_dir / resolved_run_id
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        research = await self.researcher.run(task, max_iterations=max_react_iterations)
+        self._check_cancel(cancel_check, "research")
+        self._emit(on_event, "run.stage_started", {"stage": "research", "agent_name": "ResearchAgent", "topic": task})
+        research = await self.researcher.run(
+            task,
+            max_iterations=max_react_iterations,
+            on_event=on_event,
+            cancel_check=cancel_check,
+        )
         (work_dir / "research_brief.json").write_text(research.brief.model_dump_json(indent=2), encoding="utf-8")
         (work_dir / "react_trace.json").write_text(
             "[" + ",\n".join(json.dumps(step, indent=2) for step in research.trace) + "\n]\n",
             encoding="utf-8",
         )
+        self._emit(
+            on_event,
+            "run.stage_completed",
+            {
+                "stage": "research",
+                "agent_name": "ResearchAgent",
+                "stop_reason": research.stop_reason,
+                "iterations": research.iterations,
+                "sources": len(research.brief.sources),
+                "claims": len(research.brief.verified_claims),
+            },
+        )
 
+        self._check_cancel(cancel_check, "audience_intelligence")
+        self._emit(on_event, "run.stage_started", {"stage": "audience_intelligence", "agent_name": "AudienceIntelligence"})
         brief = research.brief
         trend_signals = [selected_candidate.trend_signal] if selected_candidate and selected_candidate.trend_signal else None
         assessment = await self.audience.assess(
@@ -75,6 +122,17 @@ class ContentOrchestrator:
             pillar_hint=pillar,
         )
         (work_dir / "audience_assessment.json").write_text(assessment.model_dump_json(indent=2), encoding="utf-8")
+        self._emit(
+            on_event,
+            "run.stage_completed",
+            {
+                "stage": "audience_intelligence",
+                "agent_name": "AudienceIntelligence",
+                "audience_score": assessment.audience_score,
+                "evidence_score": assessment.evidence_score,
+                "evidence_gap": assessment.evidence_gap,
+            },
+        )
 
         duration = target_duration_seconds or assessment.recommended_duration_seconds
         duration = max(15, min(90, duration))
@@ -86,13 +144,44 @@ class ContentOrchestrator:
         script = None
 
         for attempt in range(3):
+            self._check_cancel(cancel_check, "scriptwriting")
+            self._emit(
+                on_event,
+                "run.stage_started",
+                {"stage": "scriptwriting", "agent_name": "ScriptAgent", "attempt": attempt + 1, "target_duration_seconds": duration},
+            )
             script = await self.scriptwriter.write(brief, duration, quality_feedback, previous, audience=assessment)
+            self._emit(
+                on_event,
+                "run.stage_completed",
+                {"stage": "scriptwriting", "agent_name": "ScriptAgent", "attempt": attempt + 1, "beats": len(script.beats)},
+            )
+            self._check_cancel(cancel_check, "quality_gate")
+            self._emit(
+                on_event,
+                "run.stage_started",
+                {"stage": "quality_gate", "agent_name": "QualityAgent", "attempt": attempt + 1},
+            )
             quality = await self.quality.evaluate(script, brief, duration, exclude_dir=work_dir)
             if assessment.evidence_gap:
                 quality.revision_notes.append(
                     f"WARNING evidence_gap: audience potential ({assessment.audience_score}/10) outpaces verified evidence ({assessment.evidence_score}/10); claims remain strictly limited to verified sources."
                 )
             (work_dir / f"quality_report_{attempt}.json").write_text(quality.model_dump_json(indent=2), encoding="utf-8")
+            self._emit(
+                on_event,
+                "run.stage_completed",
+                {
+                    "stage": "quality_gate",
+                    "agent_name": "QualityAgent",
+                    "attempt": attempt + 1,
+                    "approved": quality.approved,
+                    "fact_check_score": quality.fact_check_score,
+                    "originality_score": quality.originality_score,
+                    "script_score": quality.script_score,
+                    "issues": quality.issues,
+                },
+            )
             if quality.approved or attempt == 2:
                 break
             previous = script
@@ -106,7 +195,7 @@ class ContentOrchestrator:
             (work_dir / "evidence_graph.json").write_text(quality.evidence_graph.model_dump_json(indent=2), encoding="utf-8")
         if quality.evidence_metrics is not None:
             record = {
-                "run_id": run_id,
+                "run_id": resolved_run_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "topic": brief.topic,
                 "content_pillar": assessment.content_pillar.value,
@@ -127,12 +216,36 @@ class ContentOrchestrator:
 
         production = None
         if produce_media and quality.approved:
+            self._check_cancel(cancel_check, "production")
+            self._emit(
+                on_event,
+                "run.stage_started",
+                {"stage": "production", "agent_name": "ProductionAgent", "illustrate_scenes": illustrate_scenes},
+            )
             production = await self.production.produce(
                 script, work_dir, seed=seed, illustrate_scenes=illustrate_scenes
             )
             (work_dir / "production_result.json").write_text(
                 production.model_dump_json(indent=2), encoding="utf-8"
             )
+            self._emit(
+                on_event,
+                "run.stage_completed",
+                {
+                    "stage": "production",
+                    "agent_name": "ProductionAgent",
+                    "video_path": production.video_path,
+                    "image_provider": production.image_provider,
+                    "tts_provider": production.tts_provider,
+                    "publish_status": production.publish_status,
+                },
+            )
+            if production.video_path:
+                self._emit(
+                    on_event,
+                    "artifact.created",
+                    {"artifact_type": "video", "path": production.video_path, "agent_name": "ProductionAgent"},
+                )
 
         publish_status = "pending_human_approval" if quality.approved else "blocked_by_quality_gate"
         response = OrchestrateResponse(

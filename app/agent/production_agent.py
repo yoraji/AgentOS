@@ -1,3 +1,4 @@
+import asyncio
 import json
 import shutil
 from pathlib import Path
@@ -44,6 +45,42 @@ class ProductionAgent:
         reuse_scene_images = reuse_scene_images or {}
         reuse_segments = reuse_segments or {}
 
+        storyboard = lesson.to_storyboard()
+        (work_dir / "storyboard.json").write_text(storyboard.model_dump_json(indent=2), encoding="utf-8")
+        # Narration depends only on the storyboard: synthesize it while images are generated.
+        tts_task = asyncio.create_task(
+            self.tts.synthesize_storyboard(storyboard, work_dir, reuse=reuse_scene_audio)
+        )
+        try:
+            return await self._produce_with_tts(
+                lesson, work_dir, frames_dir, video_dir, storyboard, tts_task, seed, illustrate_scenes,
+                reuse_scene_images, reuse_segments, video_filename, skip_poster, transition, motion_profile,
+            )
+        finally:
+            if not tts_task.done():
+                tts_task.cancel()
+                try:
+                    await tts_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001 - already failing upstream
+                    pass
+
+    async def _produce_with_tts(
+        self,
+        lesson: LessonPackage,
+        work_dir: Path,
+        frames_dir: Path,
+        video_dir: Path,
+        storyboard,
+        tts_task: "asyncio.Task",
+        seed: int | None,
+        illustrate_scenes: bool,
+        reuse_scene_images: dict[int, Path],
+        reuse_segments: dict[int, Path],
+        video_filename: str,
+        skip_poster: bool,
+        transition: str,
+        motion_profile: str,
+    ) -> ProductionResult:
         image_path = work_dir / "tiktok_lesson.png"
         providers: list[str] = []
         if not skip_poster or not image_path.exists():
@@ -54,9 +91,6 @@ class ProductionAgent:
             providers.append(plate.provider)
         manifest_path = frames_dir / "layout_manifest.json"
         checks = self.verifier.verify(image_path, lesson, manifest_path) if image_path.exists() and manifest_path.exists() else []
-
-        storyboard = lesson.to_storyboard()
-        (work_dir / "storyboard.json").write_text(storyboard.model_dump_json(indent=2), encoding="utf-8")
 
         scene_backgrounds: list[Path] = []
         reused_images: list[int] = []
@@ -73,27 +107,36 @@ class ProductionAgent:
                     "[" + ",\n".join(b.model_dump_json(indent=2) for b in scene_briefs) + "\n]\n",
                     encoding="utf-8",
                 )
-            for idx in range(len(lesson.beats)):
+            # Bounded concurrency: anonymous Pollinations allows 1 request/IP, OpenAI allows more.
+            semaphore = asyncio.Semaphore(max(1, self.settings.image_concurrency))
+
+            async def render_scene(idx: int) -> tuple[Path, str | None]:
                 scene_img = frames_dir / f"scene_{idx}.png"
                 cached = reuse_scene_images.get(idx)
                 if idx not in pending_indices and cached and cached.exists():
                     if cached.resolve() != scene_img.resolve():
                         shutil.copy2(cached, scene_img)
-                    scene_backgrounds.append(scene_img)
-                    reused_images.append(idx)
-                    continue
+                    return scene_img, None
                 assert scene_briefs is not None
                 scene_brief = scene_briefs[idx]
                 scene_seed = (seed + idx + 1) if seed is not None else None
-                scene_plate = await self.image_service.generate_base_plate(
-                    scene_brief, frames_dir / f"scene_{idx}", seed=scene_seed
-                )
-                providers.append(scene_plate.provider)
-                self._save_scene_image(scene_plate.image, scene_brief, scene_img)
-                scene_backgrounds.append(scene_img)
-                generated_images.append(idx)
+                async with semaphore:
+                    scene_plate = await self.image_service.generate_base_plate(
+                        scene_brief, frames_dir / f"scene_{idx}", seed=scene_seed
+                    )
+                await asyncio.to_thread(self._save_scene_image, scene_plate.image, scene_brief, scene_img)
+                return scene_img, scene_plate.provider
 
-        tts_result = await self.tts.synthesize_storyboard(storyboard, work_dir, reuse=reuse_scene_audio)
+            results = await asyncio.gather(*(render_scene(idx) for idx in range(len(lesson.beats))))
+            for idx, (scene_img, provider) in enumerate(results):
+                scene_backgrounds.append(scene_img)
+                if provider is None:
+                    reused_images.append(idx)
+                else:
+                    providers.append(provider)
+                    generated_images.append(idx)
+
+        tts_result = await tts_task
         video_path = work_dir / video_filename
         self.renderer.render_video(
             storyboard=storyboard,

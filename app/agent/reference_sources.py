@@ -1,3 +1,4 @@
+import asyncio
 import re
 from typing import Any
 
@@ -285,6 +286,34 @@ def _normalize_work(work: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+OPENALEX_RETRY_STATUSES = {429, 500, 502, 503, 504}
+OPENALEX_MAX_ATTEMPTS = 4
+OPENALEX_MAX_BACKOFF_SECONDS = 8.0
+
+
+async def _openalex_get(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+    """GET with bounded backoff on rate limits / transient failures (honors Retry-After)."""
+    for attempt in range(OPENALEX_MAX_ATTEMPTS):
+        last = attempt == OPENALEX_MAX_ATTEMPTS - 1
+        try:
+            response = await client.get(url, **kwargs)
+        except (httpx.TransportError, httpx.TimeoutException):
+            if last:
+                raise
+            await asyncio.sleep(min(1.0 * 2**attempt, OPENALEX_MAX_BACKOFF_SECONDS))
+            continue
+        if response.status_code not in OPENALEX_RETRY_STATUSES or last:
+            return response
+        try:
+            delay = float(response.headers.get("retry-after", ""))
+        except ValueError:
+            delay = 1.0 * 2**attempt
+        if delay > OPENALEX_MAX_BACKOFF_SECONDS:
+            return response  # e.g. exhausted daily budget: waiting won't help, fail fast
+        await asyncio.sleep(max(0.0, delay))
+    raise RuntimeError("unreachable")
+
+
 async def query_openalex(
     query: str | None,
     work_id: str | None,
@@ -292,19 +321,25 @@ async def query_openalex(
     doi: str | None = None,
 ) -> list[dict[str, Any]]:
     headers = {"User-Agent": "AgentOs-ResearchAgent/3.0 (educational TikTok research)"}
+    from app.config import get_settings
+
+    api_key = get_settings().openalex_api_key
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
         if doi:
-            response = await client.get(f"{OPENALEX_API}/https://doi.org/{doi}", headers=headers)
+            response = await _openalex_get(client, f"{OPENALEX_API}/https://doi.org/{doi}", headers=headers)
             if response.status_code == 200:
                 normalized = _normalize_work(response.json())
                 return [normalized] if normalized else []
             return []
         if work_id:
-            response = await client.get(f"{OPENALEX_API}/{work_id}", headers=headers)
+            response = await _openalex_get(client, f"{OPENALEX_API}/{work_id}", headers=headers)
             response.raise_for_status()
             normalized = _normalize_work(response.json())
             return [normalized] if normalized else []
-        response = await client.get(
+        response = await _openalex_get(
+            client,
             OPENALEX_API,
             params={"search": query, "per-page": max_results, "filter": "has_abstract:true,is_retracted:false"},
             headers=headers,

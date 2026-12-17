@@ -152,7 +152,7 @@ class ImprovementPlanner:
                 "Sharpens the hook/payoff and removes redundant or unsupported narration while preserving successful beats.",
                 [w.weakness_id for w in ws_for_script],
                 [fact_act] if fact_act else [],
-                cost=LLM_CALL_COST if self.settings.openai_api_key else 0.0,
+                cost=LLM_CALL_COST if self.settings.active_llm_provider else 0.0,
             )
             for b in beat_list:
                 invalidated.update({f"script:beat_{b:02d}", f"overlay:scene_{b:02d}", f"segment:scene_{b:02d}"})

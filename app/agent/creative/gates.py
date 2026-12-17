@@ -105,23 +105,6 @@ def evaluate_gate(report: EvaluationReport, config: GateConfig | None = None) ->
             reasons=["Low factual reliability score lacks an auto-blocking EvidenceGraph-verified CriticalFailure."],
         )
 
-    if report.missing_evidence:
-        return GateDecision(
-            decision_state=EvaluationDecisionState.NEEDS_MORE_EVIDENCE,
-            publish_status="pending_human_approval",
-            requested_observations=list(report.missing_evidence),
-            reasons=[f"Missing required observations: {[k.value for k in report.missing_evidence]}"],
-        )
-
-    abstained_required = [f for f in report.findings if f.abstained and f.dimension in CREATIVE_DIMENSIONS]
-    if abstained_required:
-        return GateDecision(
-            decision_state=EvaluationDecisionState.NEEDS_MORE_EVIDENCE,
-            publish_status="pending_human_approval",
-            requested_observations=list(dict.fromkeys(k for f in abstained_required for k in _default_kinds(f.dimension))),
-            reasons=[f"Abstained on {f.dimension.value}: {f.abstention_reason}" for f in abstained_required],
-        )
-
     low_conf_major = [
         w
         for f in report.findings if f.dimension in CREATIVE_DIMENSIONS
@@ -151,10 +134,29 @@ def evaluate_gate(report: EvaluationReport, config: GateConfig | None = None) ->
             reasons.append(f"Creative score {creative:.2f} below {cfg.min_creative_score:.2f}.")
         reasons.extend(f"Dimension {f.dimension.value} scored {f.score:.2f}." for f in weak_dims)
         reasons.extend(f"Major weakness {w.weakness_id}: {w.description[:120]}" for w in major_ws[:4])
+        if report.missing_evidence:
+            reasons.append(f"Additional evidence still missing for full coverage: {[k.value for k in report.missing_evidence]}")
         return GateDecision(
             decision_state=EvaluationDecisionState.IMPROVEMENT_REQUIRED,
             publish_status="pending_human_approval",
             reasons=reasons,
+        )
+
+    if report.missing_evidence:
+        return GateDecision(
+            decision_state=EvaluationDecisionState.NEEDS_MORE_EVIDENCE,
+            publish_status="pending_human_approval",
+            requested_observations=list(report.missing_evidence),
+            reasons=[f"Missing required observations: {[k.value for k in report.missing_evidence]}"],
+        )
+
+    abstained_required = [f for f in report.findings if f.abstained and f.dimension in CREATIVE_DIMENSIONS]
+    if abstained_required:
+        return GateDecision(
+            decision_state=EvaluationDecisionState.NEEDS_MORE_EVIDENCE,
+            publish_status="pending_human_approval",
+            requested_observations=list(dict.fromkeys(k for f in abstained_required for k in _default_kinds(f.dimension))),
+            reasons=[f"Abstained on {f.dimension.value}: {f.abstention_reason}" for f in abstained_required],
         )
 
     if creative is None:

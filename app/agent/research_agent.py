@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.evidence_graph import EvidenceGraph
 from app.agent.react import ReActEngine, ReActState, ToolRegistry
+from app.agent.react.engine import CancelCheck, ReActEventCallback
 from app.agent.react.state import ReActDecision
 from app.agent.reference_sources import (
     build_reference_brief,
@@ -236,11 +237,22 @@ async def search_references(args: dict[str, Any], state: ReActState) -> dict[str
     evergreen = match_evergreen(state.task)
     query = evergreen["query"] if evergreen and evergreen.get("query") else args["query"]
     refs: list[dict[str, Any]] = []
+    related_task = query_openalex(query, None, args["max_results"])
     if evergreen and evergreen.get("doi"):
-        refs = await query_openalex(None, None, 1, doi=evergreen["doi"])
-        for pinned in refs:
-            pinned["is_canonical"] = True
-    related = await query_openalex(query, None, args["max_results"])
+        # Pinned DOI lookup and related search are independent: run them concurrently.
+        # A failed pinned lookup must not discard the related-search results.
+        pinned_result, related_result = await asyncio.gather(
+            query_openalex(None, None, 1, doi=evergreen["doi"]), related_task, return_exceptions=True
+        )
+        if isinstance(related_result, BaseException):
+            raise related_result
+        related = related_result
+        if not isinstance(pinned_result, BaseException):
+            refs = pinned_result
+            for pinned in refs:
+                pinned["is_canonical"] = True
+    else:
+        related = await related_task
     seen = {r["reference_id"] for r in refs}
     refs.extend(r for r in related if r["reference_id"] not in seen)
     refs = refs[: args["max_results"]]
@@ -762,12 +774,21 @@ class ResearchAgent:
             policy=self.policy,
         )
 
-    async def run(self, task: str, max_iterations: int = 8) -> ResearchResponse:
+    async def run(
+        self,
+        task: str,
+        max_iterations: int = 8,
+        *,
+        on_event: ReActEventCallback | None = None,
+        cancel_check: CancelCheck | None = None,
+    ) -> ResearchResponse:
         self.engine.max_iterations = max_iterations
         self.policy.max_iterations = max_iterations
         state = await self.engine.run(
             agent_name="ResearchAgent",
             task=task,
+            on_event=on_event,
+            cancel_check=cancel_check,
         )
         try:
             brief = ResearchBrief.model_validate(state.artifacts.get("final") or {})
@@ -775,7 +796,17 @@ class ResearchAgent:
             if is_arxiv_task(state.task):
                 brief = build_brief_from_state(state)
             else:
-                brief = build_reference_brief(state.task, state)
+                try:
+                    brief = build_reference_brief(state.task, state)
+                except ValueError as exc:
+                    errors = [str(s.observation)[:300] for s in state.steps if s.status == "error"]
+                    hint = ""
+                    if any("429" in e for e in errors):
+                        hint = " OpenAlex is rate-limiting this network; set OPENALEX_API_KEY (free) or retry later."
+                    raise RuntimeError(
+                        f"Research found no verifiable reference for {state.task!r}.{hint}"
+                        + (f" Last tool error: {errors[-1]}" if errors else "")
+                    ) from exc
 
         trace = [
             {

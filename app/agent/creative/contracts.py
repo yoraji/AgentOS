@@ -264,12 +264,12 @@ class EvaluationContext(StrictContract):
     topic: str = Field(min_length=3, max_length=300)
     objective: str = Field(min_length=5, max_length=500)
     target_audience: str = Field(min_length=3, max_length=300)
-    content_pillar: ContentPillar
+    content_pillar: ContentPillar | None = None
     profile_id: str = Field(min_length=2, max_length=60)
     target_duration_seconds: float = Field(gt=0.0, le=600.0)
     intended_emotional_effect: str = Field(min_length=3, max_length=300)
     creative_direction: str = Field(min_length=3, max_length=600)
-    script_text: str = Field(min_length=1, max_length=20000)
+    script_text: str = Field(default="", max_length=20000)
     transcript_text: str | None = Field(default=None, max_length=20000)
     video_ref: str = Field(min_length=1, max_length=1000)
     audio_ref: str | None = Field(default=None, max_length=1000)
@@ -278,6 +278,15 @@ class EvaluationContext(StrictContract):
     verified_claims: list[str] = Field(default_factory=list, max_length=50)
     rubric_version: str = Field(pattern=r"^\d+\.\d+\.\d+$")
     constraints: list[str] = Field(default_factory=list, max_length=50)
+    video_duration_seconds: float | None = Field(default=None, gt=0.0)
+    video_width: int | None = Field(default=None, gt=0)
+    video_height: int | None = Field(default=None, gt=0)
+    video_fps: float | None = Field(default=None, gt=0.0)
+    scene_boundaries: list[tuple[float, float]] = Field(default_factory=list)
+    narration_provider: str | None = Field(default=None, max_length=120)
+    caption_metadata: list[dict[str, str | int | float]] = Field(default_factory=list, max_length=100)
+    require_narration: bool = False
+    missing_information: list[str] = Field(default_factory=list, max_length=50)
 
 
 class EvaluatorConfig(StrictContract):
@@ -315,10 +324,18 @@ class EvaluatedWeakness(StrictContract):
         return self
 
 
+class FindingState(str, Enum):
+    EVALUATED = "evaluated"
+    NOT_EVALUATED = "not_evaluated"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    EVALUATION_ERROR = "evaluation_error"
+
+
 class EvaluationFinding(StrictContract):
     finding_id: str = Field(pattern=r"^find_[A-Za-z0-9_-]{2,80}$")
     schema_version: str = Field(default=EVALUATION_SCHEMA_VERSION, pattern=r"^\d+\.\d+\.\d+$")
     dimension: EvaluationDimension
+    state: FindingState = FindingState.EVALUATED
     score: float | None = Field(default=None, ge=0.0, le=10.0)
     abstained: bool = False
     abstention_reason: str | None = Field(default=None, max_length=500)
@@ -327,21 +344,29 @@ class EvaluationFinding(StrictContract):
     interpretations: list[EvaluationInterpretation] = Field(default_factory=list, max_length=20)
     confidence: float = Field(ge=0.0, le=1.0)
     source: ObservationSource
+    limitations: list[str] = Field(default_factory=list, max_length=20)
     weaknesses: list[EvaluatedWeakness] = Field(default_factory=list, max_length=30)
     recommended_corrections: list[str] = Field(default_factory=list, max_length=20)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _infer_state(cls, data):
+        if isinstance(data, dict) and "state" not in data and data.get("abstained"):
+            data = {**data, "state": FindingState.INSUFFICIENT_EVIDENCE}
+        return data
+
     @model_validator(mode="after")
     def _validate_finding(self) -> "EvaluationFinding":
-        if self.abstained:
-            if self.score is not None or not self.abstention_reason:
-                raise ValueError("Abstained findings must have score=None and an abstention_reason")
-        else:
-            if self.score is None:
-                raise ValueError("Non-abstained findings require a score")
+        if self.state == FindingState.EVALUATED:
+            if self.abstained or self.score is None:
+                raise ValueError("Evaluated findings must set abstained=False and provide a score")
             if len(self.explanation.strip()) < 5:
-                raise ValueError("Non-abstained findings require an explanation")
+                raise ValueError("Evaluated findings require an explanation")
             if not self.observation_ids:
-                raise ValueError("Non-abstained findings must cite supporting observations")
+                raise ValueError("Evaluated findings must cite supporting observations")
+        else:
+            if not self.abstained or self.score is not None or not self.abstention_reason:
+                raise ValueError("Non-evaluated findings must set abstained=True, score=None, and an abstention_reason")
         if self.dimension in CREATIVE_DIMENSIONS and self.source == ObservationSource.DETERMINISTIC:
             raise ValueError("Creative dimension judgments cannot be tagged as deterministic measurements")
         return self
@@ -431,6 +456,7 @@ class EvaluationReport(StrictContract):
     track_scores: TrackScores = Field(default_factory=TrackScores)
     disagreements: list[EvaluationDisagreement] = Field(default_factory=list, max_length=50)
     missing_evidence: list[ObservationKind] = Field(default_factory=list)
+    capabilities_unavailable: list[str] = Field(default_factory=list, max_length=50)
     decision_state: EvaluationDecisionState = EvaluationDecisionState.PENDING_EVALUATION
     publish_status: Literal["pending_human_approval", "blocked_by_quality_gate"] = "pending_human_approval"
     created_at: str = Field(min_length=10, max_length=60)

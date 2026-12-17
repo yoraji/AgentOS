@@ -5,6 +5,7 @@ import math
 import re
 import statistics
 import subprocess
+import tempfile
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,11 +24,14 @@ from app.agent.creative.models import (
     AudioAnalysis,
     BlankInterval,
     CapabilityReport,
+    CaptionCheck,
     CreativePolicy,
     FrameSample,
     FrozenInterval,
     RepeatedScenePair,
     SceneSegment,
+    TranscriptResult,
+    TranscriptSegment,
     VideoAnalysisReport,
 )
 from app.agent.creative.policy import load_policy
@@ -83,6 +87,8 @@ class VideoAnalyzer:
             raise FileNotFoundError(f"Video file not found: {path}")
 
         probe = self._probe(path)
+        if probe["width"] <= 0 or probe["height"] <= 0:
+            raise ValueError(f"Invalid or unsupported media (no decodable video stream): {path}")
         sha = self._sha256(path)
         video_id = path.parent.name if path.stem in ("final", "video") else path.stem
         frames, audio_pcm = await asyncio.gather(
@@ -150,8 +156,22 @@ class VideoAnalyzer:
             capabilities.append(CapabilityReport(name="vlm_scene_relevance", available=False, detail="No vision model configured/verified"))
             unavailable.append("vlm_scene_relevance_unavailable")
 
+        transcript: TranscriptResult | None = None
         if audio.has_audio_stream and await self.transcription.is_available():
-            capabilities.append(CapabilityReport(name="asr_transcription", available=True, detail=self.transcription.name))
+            try:
+                transcript = await self._transcribe_audio(path, duration)
+                capabilities.append(
+                    CapabilityReport(
+                        name="asr_transcription",
+                        available=True,
+                        detail=f"{self.transcription.name}: {len(transcript.segments)} segments, {len(transcript.text.split())} words",
+                    )
+                )
+            except Exception as exc:
+                capabilities.append(
+                    CapabilityReport(name="asr_transcription", available=False, detail=f"ASR failed: {type(exc).__name__}")
+                )
+                unavailable.append(f"asr_error:{type(exc).__name__}")
         else:
             capabilities.append(
                 CapabilityReport(
@@ -162,6 +182,10 @@ class VideoAnalyzer:
             )
             if audio.has_audio_stream:
                 unavailable.append("asr_transcription_unavailable")
+
+        captions = self._check_captions(path, scenes, transcript)
+        if not captions:
+            unavailable.append("caption_metadata_unavailable")
 
         return VideoAnalysisReport(
             analysis_id=f"ana-{sha[:12]}",
@@ -185,9 +209,190 @@ class VideoAnalyzer:
             opening_luma=opening_luma,
             opening_center_diff=opening_diff,
             audio=audio,
+            transcript=transcript,
+            captions=captions,
             frame_interpretations=interpretations,
             created_at=datetime.now(timezone.utc).isoformat(),
         )
+
+    async def _transcribe_audio(self, video_path: Path, duration: float) -> TranscriptResult:
+        with tempfile.TemporaryDirectory(prefix="agentos_asr_") as tmp:
+            wav_path = Path(tmp) / "audio.wav"
+            proc = await asyncio.create_subprocess_exec(
+                self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(f"Audio extraction for ASR failed: {stderr.decode('utf-8', errors='replace')[:200]}")
+            raw = await self.transcription.transcribe(wav_path)
+
+        if not isinstance(raw, dict):
+            raise ValueError("Transcription backend returned a non-object payload")
+        text = str(raw.get("text") or "").strip()
+        segments: list[TranscriptSegment] = []
+        dropped = 0
+        for item in raw.get("segments") or []:
+            if not isinstance(item, dict):
+                dropped += 1
+                continue
+            try:
+                start = float(item.get("start", 0.0))
+                end = float(item.get("end", start))
+            except (TypeError, ValueError):
+                dropped += 1
+                continue
+            seg_text = str(item.get("text") or "").strip()
+            if not seg_text or not (math.isfinite(start) and math.isfinite(end)):
+                dropped += 1
+                continue
+            if start < 0.0 or end < start or start > duration + 0.5 or end > duration + 0.5:
+                dropped += 1
+                continue
+            end = min(end, round(duration, 3))
+            conf = item.get("confidence")
+            if conf is None and isinstance(item.get("avg_logprob"), (int, float)):
+                conf = round(max(0.0, min(1.0, math.exp(float(item["avg_logprob"])))), 4)
+            elif isinstance(conf, (int, float)):
+                conf = round(max(0.0, min(1.0, float(conf))), 4)
+            else:
+                conf = None
+            segments.append(
+                TranscriptSegment(
+                    start_seconds=round(start, 3),
+                    end_seconds=round(end, 3),
+                    text=seg_text,
+                    confidence=conf,
+                )
+            )
+        return TranscriptResult(
+            text=text or " ".join(s.text for s in segments),
+            segments=segments,
+            language=str(raw["language"])[:30] if raw.get("language") else None,
+            provider=self.transcription.name,
+            dropped_segments=dropped,
+        )
+
+    def _check_captions(
+        self, video_path: Path, scenes: list[SceneSegment], transcript: TranscriptResult | None
+    ) -> list[CaptionCheck]:
+        checks: list[CaptionCheck] = []
+        run_dir = video_path.parent
+        for scene in scenes:
+            caption = scene.caption.strip()
+            if not caption:
+                continue
+            dur = max(0.1, scene.end_seconds - scene.start_seconds)
+            words = caption.split()
+            word_count = len(words)
+            char_count = len(caption)
+            wpm = round(word_count / dur * 60.0, 1)
+            cps = round(char_count / dur, 2)
+            reading_ok = cps <= 20.0 and wpm <= 200.0
+            length_ok = word_count <= 12
+            safe_ok, safe_src = self._check_caption_safe_zone(run_dir, scene.scene_index)
+            issues: list[str] = []
+            if not length_ok:
+                issues.append("caption_exceeds_12_words")
+            if not reading_ok:
+                issues.append(f"caption_reading_speed_exceeded ({cps:.1f} cps, {wpm:.0f} wpm)")
+            if safe_ok is False:
+                issues.append("caption_outside_tiktok_safe_zone")
+
+            overlap: float | None = None
+            full_overlap: float | None = None
+            speech_in_window: float | None = None
+            if transcript and transcript.segments:
+                cap_tokens = {t for t in re.findall(r"[a-z0-9]+", caption.lower()) if len(t) > 1}
+                all_sp_tokens = set(re.findall(r"[a-z0-9]+", transcript.text.lower()))
+                speech_in_window = round(
+                    sum(
+                        max(0.0, min(s.end_seconds, scene.end_seconds) - max(s.start_seconds, scene.start_seconds))
+                        for s in transcript.segments
+                    ),
+                    3,
+                )
+                spoken = " ".join(
+                    s.text for s in transcript.segments
+                    if s.end_seconds > scene.start_seconds and s.start_seconds < scene.end_seconds
+                )
+                sp_tokens = set(re.findall(r"[a-z0-9]+", spoken.lower()))
+                if cap_tokens:
+                    overlap = round(len(cap_tokens & sp_tokens) / len(cap_tokens), 4) if sp_tokens else 0.0
+                    full_overlap = round(len(cap_tokens & all_sp_tokens) / len(cap_tokens), 4) if all_sp_tokens else 0.0
+                    has_real_speech = len(all_sp_tokens) >= 5
+                    if has_real_speech and speech_in_window < 0.3 and dur >= 1.5:
+                        issues.append("no_speech_in_caption_window")
+                    elif has_real_speech and overlap == 0.0 and full_overlap >= 0.6:
+                        issues.append(f"caption_timing_drift (matches other scenes at {full_overlap:.2f})")
+
+            checks.append(
+                CaptionCheck(
+                    scene_index=scene.scene_index,
+                    start_seconds=scene.start_seconds,
+                    end_seconds=scene.end_seconds,
+                    text=caption,
+                    word_count=word_count,
+                    char_count=char_count,
+                    words_per_minute=wpm,
+                    chars_per_second=cps,
+                    reading_speed_ok=reading_ok,
+                    length_ok=length_ok,
+                    safe_zone_ok=safe_ok,
+                    safe_zone_source=safe_src,
+                    transcript_overlap=overlap,
+                    full_transcript_overlap=full_overlap,
+                    speech_in_window_seconds=speech_in_window,
+                    issues=issues,
+                )
+            )
+        return checks
+
+    def _check_caption_safe_zone(self, run_dir: Path, scene_index: int) -> tuple[bool | None, str]:
+        for candidate in (
+            run_dir / "frames" / "video" / f"overlay_{scene_index}.png",
+            run_dir / "frames" / f"overlay_{scene_index}.png",
+        ):
+            if candidate.exists():
+                try:
+                    with Image.open(candidate) as img:
+                        rgba = img.convert("RGBA")
+                        band_top, band_bottom = 1240, min(1510, rgba.height)
+                        band = rgba.crop((0, band_top, rgba.width, band_bottom))
+                        px = band.load()
+                        xs: list[int] = []
+                        ys: list[int] = []
+                        for y in range(band.height):
+                            for x in range(band.width):
+                                r, g, b, alpha = px[x, y]
+                                if alpha > 200 and r > 175 and g > 175 and b > 175:
+                                    xs.append(x)
+                                    ys.append(y + band_top)
+                    if not xs:
+                        return self._layout_safe_zone_fallback()
+                    s = self.settings
+                    ok = (
+                        min(xs) >= s.tiktok_safe_left - 2
+                        and max(xs) + 1 <= s.tiktok_safe_right + 2
+                        and min(ys) >= s.tiktok_safe_top
+                        and max(ys) + 1 <= s.tiktok_safe_bottom + 2
+                    )
+                    return ok, "rendered_overlay_png"
+                except Exception:
+                    return None, "overlay_read_error"
+        return self._layout_safe_zone_fallback()
+
+    def _layout_safe_zone_fallback(self) -> tuple[bool, str]:
+        s = self.settings
+        layout_ok = (
+            s.tiktok_safe_left >= 0
+            and s.tiktok_safe_right <= s.video_width
+            and 1518 + 5 <= s.tiktok_safe_bottom
+            and 1276 >= s.tiktok_safe_top
+        )
+        return layout_ok, "renderer_layout_rules"
 
     def _probe(self, path: Path) -> dict[str, Any]:
         proc = subprocess.run([self.ffmpeg_bin, "-hide_banner", "-i", str(path)], capture_output=True, text=True)

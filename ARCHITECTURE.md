@@ -1,7 +1,7 @@
 # AgentOs — System Architecture & Creative Self-Improvement Engine Design
 
-**Version:** 3.0 (core pipeline) → 3.1 (Evaluation Engine, Phase 1 implemented; Phases 2–8 pending)
-**Date:** December 14, 2026 (audit sync; original design December 12, 2026)
+**Version:** 3.0 (core pipeline) → 3.1 (Evaluation Engine, Phases 1–2 implemented; Phases 3–8 pending)
+**Date:** December 14, 2026 (Phase 2 sync; original design December 12, 2026)
 **Editorial identity:** *"Understand yourself. Discover the future. Become more."*
 **Primary objective:** Grow an English-speaking TikTok audience through verified, engaging, faceless cinematic anime videos — optimizing for audience growth and creative quality, not video volume.
 
@@ -9,23 +9,27 @@
 
 ## 0. Implementation Status (Verified December 14, 2026)
 
-Sections 1–7 describe the verified core pipeline and baseline measurements. Sections 8–15 are the **3.1 design specification**; the table below distinguishes what is **actually implemented on disk** from design-only or partially wired items. Nothing in the 3.1 subsystem is wired into `ContentOrchestrator`, `app/cli.py`, or `app/api/routes.py` yet.
+Sections 1–7 describe the verified core pipeline and baseline measurements. Sections 8–15 are the **3.1 design specification**; the table below distinguishes what is **actually implemented on disk** from design-only or partially wired items. **Phase 2** exposes the runnable evaluation path via `python -m app.cli --evaluate-video <path>` (see `docs/agents/EvaluationEngine.md` and `docs/API_DESIGN.md`). The 3.1 subsystem is not yet wired into `ContentOrchestrator` or `app/api/routes.py`.
 
 | Module (`app/agent/creative/` unless noted) | Status | Verified notes |
 |---|---|---|
-| `video_analyzer.py`, `backends.py` | **Implemented (partial multimodal)** | Deterministic FFmpeg + Pillow ROI diff, scene cuts, frozen tails, black/blank, repeats, audio levels/silence/speech-band heuristic. Optional OpenAI-compatible VLM keyframe descriptions with timestamp snapping and score clamping. **ASR (`TranscriptionBackend`) is health-checked but `.transcribe()` is not yet called.** |
-| `critic.py` (`CreativeCritic`) | **Implemented (legacy 13-dim rubric)** | Deterministic + optional VLM scoring, timestamped `CreativeWeakness` list, `EvidenceGraph`/`QualityReport` factual checks. Not yet migrated to the 12-dimension `contracts.py` findings (`LEGACY_DIMENSION_MAP` bridges the two). |
-| `improvement_planner.py`, `asset_graph.py`, `revision_controller.py`, `version_evaluator.py` | **Implemented & regression-tested** | Minimal change-set planning (non-hook text edits preserve scene images), content-addressed DAG invalidation, ReAct selective regeneration into immutable `versions/v<n>/` (never deletes prior versions), targeted per-beat `EvidenceGraph` check, factual/technical/dimension regression vetoes, best-version vs. human-approval separation. |
+| `video_analyzer.py`, `backends.py` | **Implemented (Phase 2)** | Deterministic FFmpeg + Pillow ROI diff, scene cuts, frozen tails, black/blank, repeats, audio levels/silence/speech-band heuristic. **Actually invokes `TranscriptionBackend.transcribe()`** on extracted 16 kHz WAV with duration-bounded segment validation. Caption checks: word count, reading speed (CPS/WPM), bright-glyph safe-zone bbox on `overlay_*.png`, speech-window presence, and timing drift. Optional VLM keyframe descriptions with timestamp snapping and score clamping. |
+| `context_builder.py`, `evidence.py`, `evaluator.py` (`EvaluationEngine`) | **Phase 2 implemented** | Runnable `EvaluationContextBuilder → VideoAnalyzer → EvidenceObservation → 12-dimension EvaluationReport → evaluate_gate` path. Explicit `FindingState` per dimension (`evaluated`, `insufficient_evidence`, `not_evaluated`, `evaluation_error`); abstains on semantic-only dimensions without VLM/ASR. |
+| `critic.py` (`CreativeCritic`) | **Implemented (reused by `EvaluationEngine`)** | Legacy 13-dim heuristic signals mapped into 12-dimension findings; substantive closing takeaways no longer misclassified as CTA-only. |
+| `improvement_planner.py`, `asset_graph.py`, `revision_controller.py`, `version_evaluator.py` | **Implemented & regression-tested** | Minimal change-set planning (non-hook text edits preserve scene images), content-addressed DAG invalidation, ReAct selective regeneration into immutable `versions/v<n>/` (never deletes prior versions), targeted per-beat `EvidenceGraph` check, factual/technical/dimension regression vetoes, best-version vs. human-approval separation. Not wired to autonomous post-render loop yet. |
 | `policy.py` (`CreativePolicy`) | **Implemented** | Threshold gate including `retention_structure`; legacy `CreativeOutcome` enum. |
-| `contracts.py`, `rubric.py`, `gates.py` | **Phase 1 implemented** | Versioned (`3.1.0`) contracts separating `EvidenceObservation` / `EvaluationInterpretation` / `ImprovementHypothesis`; 12-dimension rubric + 4 content profiles; 7 explicit `EvaluationDecisionState`s with evidence-weighted blocking rules (deterministic technical + EvidenceGraph-verified factual block; unverified AI assertions request evidence; unresolved major disagreements escalate to human). |
+| `contracts.py`, `rubric.py`, `gates.py` | **Phases 1–2 implemented** | Versioned (`3.1.0`) contracts separating `EvidenceObservation` / `EvaluationInterpretation` / `ImprovementHypothesis`; `FindingState` + `limitations`; 12-dimension rubric + 4 content profiles; 7 explicit `EvaluationDecisionState`s with evidence-weighted blocking rules. |
 | `reliability.py` (`EvaluatorReliabilityMonitor`) | **Phase 1 implemented** | Repeated-run consistency (grouped per evaluator/model/rubric version), human–AI agreement, FP/FN and critical-failure recall (from human-confirmed codes only), pairwise agreement, calibration bins, cost/latency. Refuses to claim calibration without completed `HumanReview` labels. |
+| `app/cli.py` (`--evaluate-video`) | **Phase 2 implemented** | Validates local MP4, prints dimension states/weaknesses/gate reasons, saves atomic `EvaluationReport` JSON (default `output/evaluations/<report_id>.json`), returns exit codes `0`/`1`/`2`/`3`/`4`. |
 | `CreativeMemory` / `EvaluationMemory` | **Not implemented** | Only `CreativeLesson` / `EvidenceTier` models exist; no persistence store. |
-| `IndependentAIAuditor`, `EvaluationAggregator`, `EvaluationContextBuilder` | **Not implemented** | Contracts exist (`EvaluatorConfig`, `EvaluationDisagreement`, `EvaluationContext`); no auditor/aggregator/builder runtime yet. |
-| `engine.py` (`CreativeSelfImprovementEngine`), benchmark dataset, CLI/API wiring | **Not implemented** | No `--evaluate-video`/`--improve-video` flags, no `/api/v1/creative/*` routes, no `improve_creative` orchestrator flag. |
+| `IndependentAIAuditor`, `EvaluationAggregator` | **Not implemented** | Contracts exist (`EvaluatorConfig`, `EvaluationDisagreement`); no auditor/aggregator runtime yet. |
+| `engine.py` (autonomous loop), benchmark dataset | **Not implemented** | No `--improve-video` flag or `improve_creative` orchestrator flag. Control Center API routes now exist (`/api/v1/runs/{id}/evaluate`, `/api/v1/evaluations/*`, `/api/v1/runs/{id}/revisions`, `/api/v1/revisions`); see `docs/control-center/ARCHITECTURE.md`. |
 
 **Test command:** `.venv/bin/python -m unittest discover -s tests -v`
 
-**Security posture:** FastAPI is a local development server with **no authentication or rate limiting**. Do not bind it to a public interface: `POST /api/v1/analytics/import` reads arbitrary local CSV/JSON paths, and `POST /api/v1/lessons/character` defaults to `force=true` (regenerates the character image, potentially incurring paid API cost).
+**Security posture (updated December 14, 2026 — Control Center):** All `/api/v1/*` routes now require a Bearer token (`Authorization: Bearer <token>`, auto-generated at `output/.control_center_token` with `0600` permissions or set via `CONTROL_CENTER_TOKEN`). `POST /api/v1/analytics/import` is confined to `output/` and `imports/` (use `POST /api/v1/analytics/upload` for external exports), `POST /api/v1/lessons/character` defaults to `force=false`, expensive endpoints are rate-limited, and artifacts are served only from allowlisted paths under `output/`. Bind to `127.0.0.1` unless deploying behind proper TLS and an explicit strong token.
+
+**AgentOS Control Center:** A browser-based React + TypeScript operational interface is served directly by FastAPI at `http://127.0.0.1:8000` (launch with `python -m app.cli --control-center`). See `docs/control-center/ARCHITECTURE.md`, `docs/control-center/SETUP.md`, and `docs/control-center/ENGINEERING_REPORT.md`.
 
 ---
 

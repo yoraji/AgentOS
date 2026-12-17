@@ -596,7 +596,10 @@ class CreativeCritic:
         payoff_score = 7.5
         closing_text = (report.scenes[-1].narration if report.scenes else "") or (lesson.beats[-1].narration if lesson else "")
         closing_low = closing_text.lower()
-        has_takeaway = any(k in closing_low for k in ("remember", "so ", "takeaway", "start", "try", "test", "check", "next time", "that's why", "this means"))
+        cta_pos = min((p for p in (closing_low.find("follow"), closing_low.find("subscribe")) if p >= 0), default=-1)
+        lead_text = closing_low[:cta_pos] if cta_pos >= 0 else closing_low
+        substantive_lead = len(lead_text.split()) >= 8 and ("." in lead_text or "!" in lead_text or cta_pos > 0)
+        has_takeaway = substantive_lead or any(k in closing_low for k in ("remember", "so ", "takeaway", "start", "try", "test", "check", "next time", "that's why", "this means"))
         has_cta_only = ("follow" in closing_low or "subscribe" in closing_low) and not has_takeaway
         if has_takeaway:
             payoff_score += 1.0
