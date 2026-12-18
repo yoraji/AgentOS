@@ -102,6 +102,8 @@ class ReActEngine:
                             max_tokens=1400,
                         )
                     except (ValidationError, ValueError, KeyError) as exc:
+                        # complete_json already retried once with a repair prompt; this is a real failure.
+                        self.llm.offline_fallback(f"ReAct {agent_name}", exc)
                         llm_failures += 1
                         state.steps.append(
                             ReActStep(

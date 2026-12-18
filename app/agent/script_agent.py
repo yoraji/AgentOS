@@ -5,6 +5,7 @@ from app.agent.llm import LLMClient
 from app.agent.prompt_utils import normalize_lesson_payload, normalize_visual_prompt
 from app.agent.reference_sources import match_evergreen
 from app.config import Settings, get_settings
+from app.services.motion.arc import HOOK_MAX_WORDS, HOOK_MIN_WORDS
 from app.schemas import (
     AudienceAssessment,
     ContentPillar,
@@ -72,9 +73,9 @@ Strict grounding rules:
 - Mention at least one real limitation or boundary when the brief provides one, without sounding academic.
 
 Retention rules:
-- Opening 1-2 seconds: a sharp, specific hook (max 10 words) that opens a curiosity gap. Vary hook types; no "Did you know?".
-- One central idea per video, explained in simple, natural spoken English (CEFR B1-B2, ~2.25 words/sec).
-- Progressive delivery: hook -> core idea/metaphor -> concrete example or twist (visual pattern change) -> satisfying payoff that answers the hook + one practical rule + a natural invitation to follow.
+- Opening 3-5 seconds: a sharp, specific hook of 5-12 words that opens a curiosity gap. Vary hook types; no "Did you know?".
+- One central idea per video, explained in simple, natural spoken English (CEFR B1-B2), narrated at 140-160 words per minute.
+- Emotional arc, in order: curiosity (the hook opens a question) -> context (the core idea in plain words) -> discovery (what the research found) -> escalation (the catch, the stakes, why it matters to the viewer) -> payoff (answer the hook + one practical rule + a natural invitation to follow).
 - Captions <= 10 words each; poster_hook 5-11 words; poster_takeaway 8-20 words; diagram_steps 2-4 short uppercase labels.
 - Avoid generic motivational clichés ("believe in yourself", "never give up", "unlock your potential", "game changer"), academic jargon, and engagement bait.
 - Visual prompts: cinematic anime film stills of the Sensei demonstrating the idea through physical metaphors (10-480 characters max each).
@@ -151,7 +152,7 @@ class ScriptAgent:
         primary = brief.sources[0]
         short_source = primary.title.split(":")[0].strip()
         concept = self._concept_name(short_source, brief.topic, pillar)
-        hook = self._fit_words(audience.suggested_hook if audience else brief.suggested_hook, 11 if tighten else 13)
+        hook = self._pick_hook(audience, brief)
 
         if evergreen:
             attribution = evergreen["attribution"]
@@ -611,6 +612,13 @@ class ScriptAgent:
         if out and out[0].islower() and not out.startswith(("arXiv", "e.g.")):
             out = out[0].upper() + out[1:]
         return out
+
+    @classmethod
+    def _pick_hook(cls, audience: AudienceAssessment | None, brief: ResearchBrief) -> str:
+        """First candidate that fits the 5-12 word hook rule (3-5 seconds at 140-160 words per minute)."""
+        candidates = [audience.suggested_hook if audience else "", brief.suggested_hook, brief.topic]
+        fitted = [cls._fit_words(c, HOOK_MAX_WORDS) for c in candidates if c and c.strip()]
+        return next((h for h in fitted if len(h.split()) >= HOOK_MIN_WORDS), fitted[0] if fitted else brief.topic)
 
     @staticmethod
     def _fit_words(text: str, max_words: int) -> str:

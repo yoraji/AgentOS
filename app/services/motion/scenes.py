@@ -4,12 +4,14 @@ import math
 import random
 from functools import lru_cache
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageStat
 
 from app.services.motion import characters as ch
 from app.services.motion.canvas import (
     HEIGHT, WIDTH, Canvas, Color, clamp, ease_back, ease_in_out, ease_out, hex_rgb, impulse, mix, progress, text_width,
 )
+from app.services.motion.arc import STAGE_PUSH
+from app.services.motion.captions import group_captions
 from app.services.motion.timeline import TimedScene, Timeline, Word
 
 WHITE: Color = (255, 255, 255)
@@ -58,15 +60,37 @@ def _draw_bubbles(c: Canvas, t: float) -> None:
         c.circle(xx - r * 0.3, yy - r * 0.3, r * 0.3, (255, 255, 255, 95))
 
 
-@lru_cache(maxsize=2)
-def _load_image(path: str) -> Image.Image:
+# Colour grade per arc stage: (target brightness 0-1, target saturation 0-1, contrast, tint, tint amount).
+# Each illustration is normalised toward its stage's look, so the arc reads the same whatever the art is.
+_GRADES = {
+    "curiosity": (0.34, 0.45, 1.05, (177, 140, 255), 0.08),
+    "context": (0.30, 0.32, 0.92, (61, 220, 255), 0.06),
+    "discovery": (0.40, 0.50, 1.08, (184, 255, 61), 0.07),
+    "escalation": (0.40, 0.68, 1.28, (255, 77, 109), 0.14),
+    "payoff": (0.38, 0.48, 1.02, (255, 197, 61), 0.10),
+}
+
+
+@lru_cache(maxsize=4)
+def _load_image(path: str, stage: str | None = None) -> Image.Image:
     with Image.open(path) as source:
-        return source.convert("RGB")
+        image = source.convert("RGB")
+    grade = _GRADES.get(stage or "")
+    if grade is None:
+        return image
+    brightness, saturation, contrast, tint, amount = grade
+    stats = ImageStat.Stat(image.convert("L"))
+    current_b = max(0.05, stats.mean[0] / 255)
+    current_s = max(0.05, ImageStat.Stat(image.convert("HSV")).mean[1] / 255)
+    image = ImageEnhance.Brightness(image).enhance(clamp(brightness / current_b, 0.6, 1.8))
+    image = ImageEnhance.Color(image).enhance(clamp(saturation / current_s, 0.5, 2.0))
+    image = ImageEnhance.Contrast(image).enhance(contrast)
+    return Image.blend(image, Image.new("RGB", image.size, tint), amount)
 
 
-def _backdrop(path: str, drift: float, size: tuple[int, int]) -> Image.Image:
+def _backdrop(path: str, drift: float, size: tuple[int, int], stage: str | None = None) -> Image.Image:
     """Illustration filling the frame, slowly panning and zooming, darkened behind the type."""
-    image = _load_image(path)
+    image = _load_image(path, stage)
     zoom = 1.04 + 0.12 * clamp(drift)
     scale = min(image.width / WIDTH, image.height / HEIGHT) / zoom
     w, h = WIDTH * scale, HEIGHT * scale
@@ -121,25 +145,13 @@ def _headline(c: Canvas, scene: TimedScene, t: float, y: float = 330, size: int 
             index += 1
 
 
-def caption_chunks(words: list[Word], max_words: int = 3, max_chars: int = 17) -> list[list[Word]]:
-    chunks: list[list[Word]] = []
-    for word in words:
-        current = chunks[-1] if chunks else None
-        if (
-            current is None
-            or len(current) >= max_words
-            or len(" ".join(w.text for w in current)) + 1 + len(word.text) > max_chars
-            or current[-1].text[-1] in ".?!,"
-        ):
-            chunks.append([word])
-        else:
-            current.append(word)
-    return chunks
+def caption_chunks(words: list[Word], max_words: int = 3, max_chars: int = 17, end: float | None = None) -> list[list[Word]]:
+    return group_captions(words, lambda w: w.text, lambda w: w.start, max_words, max_chars, end)
 
 
 def _captions(c: Canvas, scene: TimedScene, t: float) -> None:
     active = None
-    for chunk in caption_chunks(scene.words):
+    for chunk in caption_chunks(scene.words, end=scene.end - WIPE_OUT):
         if chunk[0].start <= t:
             active = chunk
     if not active or t > scene.end - WIPE_OUT:
@@ -446,12 +458,15 @@ def render_frame(timeline: Timeline, t: float, ss: int = 2) -> Image.Image:
     accent = hex_rgb(scene.accent)
     size = (WIDTH * ss, HEIGHT * ss)
     drift = (t - scene.start) / max(0.1, scene.end - scene.start)
-    frame = _backdrop(scene.spec.image, drift, size) if scene.spec.image else _background(t, accent, size)
+    frame = _backdrop(scene.spec.image, drift, size, scene.stage) if scene.spec.image else _background(t, accent, size)
     c = Canvas(frame, ss)
 
     # Slow push-in, plus a punch and shake on every cue.
+    # Camera energy follows the emotional arc: calm context, a building push, a pulsing escalation.
+    push = STAGE_PUSH.get(scene.stage, 1.0)
+    pulse = 0.025 * max(0.0, math.sin(t * math.tau * 1.6)) ** 3 if scene.stage == "escalation" else 0.0
     punch = min(1.0, sum(impulse(t, cue, 7) for cue in scene.cues))
-    c.camera(1 + 0.045 * drift + 0.035 * punch, 11 * punch * math.sin(t * 71), 11 * punch * math.cos(t * 83))
+    c.camera(1 + 0.045 * push * drift + pulse + 0.035 * punch, 11 * punch * math.sin(t * 71), 11 * punch * math.cos(t * 83))
     _draw_bubbles(c, t)
     _SCENES[scene.spec.kind](c, scene, t)
     c.camera()

@@ -101,7 +101,9 @@ def mix_soundtrack(
     hit_times: list[float] | None = None,
     music: bool = True,
     seed: int = 7,
+    sections: list[tuple[float, float]] | None = None,
 ) -> Path:
+    """``sections`` is ``(start_seconds, music_level)`` per scene: the bed rises and falls with the arc."""
     rng = random.Random(seed)
     voice = _read_mono(narration_wav)
     n = max(int(total_seconds * SAMPLE_RATE), len(voice))
@@ -114,13 +116,20 @@ def mix_soundtrack(
     # Duck music under narration (20 ms RMS follower, smoothed).
     block = int(0.02 * SAMPLE_RATE)
     env = 0.0
+    section_level = sections[0][1] if sections else 1.0
     mixed = array("h", bytes(2 * n))
     for b0 in range(0, n, block):
         seg = voice[b0 : b0 + block]
         rms = math.sqrt(sum(s * s for s in seg) / len(seg)) / 32768.0 if len(seg) else 0.0
         target = 1.0 if rms > 0.01 else 0.0
         env += (target - env) * (0.5 if target > env else 0.08)
-        music_gain = 0.55 - 0.33 * env
+        level = 1.0
+        if sections:
+            now = b0 / SAMPLE_RATE
+            target_level = next((lv for st, lv in reversed(sections) if st <= now), sections[0][1])
+            section_level += (target_level - section_level) * 0.02  # ~1 s glide between stages
+            level = section_level
+        music_gain = (0.55 - 0.33 * env) * level
         for i in range(b0, min(b0 + block, n)):
             v = (voice[i] / 32768.0) if i < len(voice) else 0.0
             s = v * 0.95 + bed[i] * music_gain

@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     anthropic_effort: str = "medium"
     llm_timeout_seconds: float = 120.0
     llm_max_retries: int = 2
+    # False: a missing provider or a failed model call stops the run with an error naming the agent.
+    # True: agents silently substitute templates/heuristics (the test suite relies on this).
+    allow_offline_fallback: bool = False
 
     # Free key from https://help.openalex.org/api/authentication/ - without it, requests share a
     # small per-IP daily budget and research fails with 429 once it is spent.

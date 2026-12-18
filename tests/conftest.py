@@ -4,6 +4,10 @@ import os
 # env vars take precedence over .env in pydantic-settings, and "" resolves to "no key".
 # Tests that need Claude pass anthropic_api_key=... explicitly (and mock the SDK client).
 os.environ["ANTHROPIC_API_KEY"] = ""
-os.environ.pop("LLM_PROVIDER", None)
+# Pin the default so a local .env (e.g. LLM_PROVIDER=offline) cannot leak into provider tests.
+os.environ["LLM_PROVIDER"] = "auto"
+# The suite runs without Claude on purpose, so let agents use their offline paths here only.
+# Production defaults to ALLOW_OFFLINE_FALLBACK=false (missing/failed model calls stop the run).
+os.environ["ALLOW_OFFLINE_FALLBACK"] = "true"
 # Real speech would make render tests slow and dependent on the machine.
 os.environ["WINDOWS_TTS_VOICE"] = ""

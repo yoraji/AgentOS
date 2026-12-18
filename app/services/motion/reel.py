@@ -10,6 +10,7 @@ from pathlib import Path
 
 import imageio_ffmpeg
 
+from app.services.motion.arc import STAGE_MUSIC
 from app.services.motion.audio import mix_soundtrack
 from app.services.motion.canvas import HEIGHT, WIDTH
 from app.services.motion.scenes import render_frame
@@ -74,6 +75,7 @@ def render_reel(spec: ReelSpec, out_dir: Path, workers: int | None = None, ss: i
             transition_times=[s.start for s in timeline.scenes[1:]],
             hit_times=[cue for s in timeline.scenes for cue in s.cues],
             music=spec.music,
+            sections=[(s.start, STAGE_MUSIC.get(s.stage, 1.0)) for s in timeline.scenes],
         )
         segments = [f.result() for f in futures]
 
@@ -100,7 +102,7 @@ def render_reel(spec: ReelSpec, out_dir: Path, workers: int | None = None, ss: i
         caption += "\nSources:\n" + "\n".join(spec.sources) + "\n"
     (out_dir / "caption.txt").write_text(caption, encoding="utf-8")
     (out_dir / "timeline.json").write_text(json.dumps([
-        {"kind": s.spec.kind, "start": round(s.start, 3), "end": round(s.end, 3),
+        {"kind": s.spec.kind, "stage": s.stage, "voice_rate": s.voice_rate, "start": round(s.start, 3), "end": round(s.end, 3),
          "words": [[w.text, round(w.start, 3)] for w in s.words]} for s in timeline.scenes
     ], indent=2), encoding="utf-8")
     return ReelResult(video_path, cover_path, timeline.duration, timeline.voice_provider)

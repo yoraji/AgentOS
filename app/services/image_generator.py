@@ -5,6 +5,7 @@ import math
 import random
 import re
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -172,43 +173,60 @@ class CinematicImageService:
             return float(match.group(1))
         return 0.0
 
-    def _generate_procedural(self, brief: VisualBrief, work_dir: Path, seed: int) -> BasePlateResult:
-        rng = random.Random(seed)
-        w, h = 1440, 2560
-        img = Image.new("RGB", (w, h))
-        px = img.load()
+    # Offline fallback scenes. The motif follows the prompt and the palette is picked per prompt, so two
+    # scenes of one video never get the same backdrop.
+    _PALETTES = (
+        # glow, horizon, line
+        ((155, 92, 36), (40, 55, 70), (235, 160, 80)),     # amber
+        ((112, 58, 170), (30, 40, 95), (196, 150, 255)),   # violet
+        ((28, 122, 132), (18, 62, 74), (96, 232, 222)),    # teal
+        ((165, 38, 52), (62, 28, 42), (255, 112, 112)),    # crimson
+        ((172, 132, 48), (72, 60, 40), (255, 214, 120)),   # dawn gold
+        ((40, 90, 170), (22, 36, 80), (120, 180, 255)),    # night blue
+    )
+    _MOTIFS = (
+        ("orb", ("question", "orb", "dojo", "mystery", "curious")),
+        ("scroll", ("scroll", "evidence", "library", "study", "research")),
+        ("maze", ("maze", "map", "path", "tools", "route", "labyrinth")),
+        ("portal", ("shift", "door", "portal", "sudden", "gate", "twist")),
+        ("stairs", ("stairs", "chart", "seal", "rise", "growth", "climb", "edge")),
+        ("constellation", ("page", "viewer", "star", "network", "connect", "constellation")),
+    )
 
-        for y in range(h):
-            ty = y / h
-            for x in range(w):
-                tx = (x - w / 2) / (w / 2)
-                warm = max(0.0, 1.0 - math.hypot(tx * 0.9, (ty - 0.40) * 1.3)) ** 1.8
-                horizon = math.exp(-((ty - 0.68) ** 2) / 0.006)
-                px[x, y] = (
-                    int(min(255, 6 + 12 * ty + 155 * warm + 40 * horizon)),
-                    int(min(255, 12 + 18 * ty + 92 * warm + 55 * horizon)),
-                    int(min(255, 22 + 24 * ty + 36 * warm + 70 * horizon)),
-                )
+    @classmethod
+    def _procedural_style(cls, prompt: str) -> tuple[str, tuple[tuple[int, int, int], ...]]:
+        key = zlib.crc32(prompt.encode("utf-8"))
+        low = prompt.lower()
+        index = next((i for i, (_, words) in enumerate(cls._MOTIFS) if any(w in low for w in words)), key % len(cls._MOTIFS))
+        return cls._MOTIFS[index][0], cls._PALETTES[index % len(cls._PALETTES)]  # one colour per motif
+
+    def _generate_procedural(self, brief: VisualBrief, work_dir: Path, seed: int) -> BasePlateResult:
+        motif, (glow, horizon_c, line) = self._procedural_style(brief.prompt)
+        rng = random.Random(seed ^ zlib.crc32(brief.prompt.encode("utf-8")))
+        w, h = 1440, 2560
+        # Paint the sky small and upscale it: smooth, and ~40x faster than per-pixel at full size.
+        sw, sh = 180, 320
+        sky = Image.new("RGB", (sw, sh))
+        px = sky.load()
+        cy = rng.uniform(0.32, 0.48)
+        for y in range(sh):
+            ty = y / sh
+            for x in range(sw):
+                tx = (x - sw / 2) / (sw / 2)
+                warm = max(0.0, 1.0 - math.hypot(tx * 0.9, (ty - cy) * 1.3)) ** 1.8
+                band = math.exp(-((ty - 0.68) ** 2) / 0.006)
+                px[x, y] = tuple(int(min(255, base + 14 * ty + g * warm + hz * band))
+                                 for base, g, hz in zip((6, 12, 22), glow, horizon_c))
+        img = sky.resize((w, h), Image.BICUBIC).convert("RGBA")
 
         haze = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         hdraw = ImageDraw.Draw(haze)
         for _ in range(7):
-            cx = rng.randint(-100, w + 100)
-            cy = rng.randint(int(h * 0.45), int(h * 0.85))
+            hx = rng.randint(-100, w + 100)
+            hy = rng.randint(int(h * 0.45), int(h * 0.85))
             rw, rh = rng.randint(350, 800), rng.randint(80, 220)
-            hdraw.ellipse((cx - rw, cy - rh, cx + rw, cy + rh), fill=(110, 160, 190, 22))
-        haze = haze.filter(ImageFilter.GaussianBlur(radius=60))
-        img = Image.alpha_composite(img.convert("RGBA"), haze)
-
-        shafts = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        sdraw = ImageDraw.Draw(shafts)
-        for offset in (-260, -60, 160):
-            sdraw.polygon(
-                [(w / 2 + offset - 30, -50), (w / 2 + offset + 60, -50), (w / 2 + offset + 320, h * 0.75), (w / 2 + offset - 180, h * 0.75)],
-                fill=(245, 180, 100, 16),
-            )
-        shafts = shafts.filter(ImageFilter.GaussianBlur(radius=35))
-        img = Image.alpha_composite(img, shafts)
+            hdraw.ellipse((hx - rw, hy - rh, hx + rw, hy + rh), fill=(*horizon_c, 40))
+        img = Image.alpha_composite(img, haze.filter(ImageFilter.GaussianBlur(radius=60)))
 
         ground = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         gdraw = ImageDraw.Draw(ground)
@@ -216,33 +234,13 @@ class CinematicImageService:
         for i in range(26):
             ry = int(h * 0.74) + i * 26
             spread = int(90 + i * 16)
-            alpha = max(4, 90 - i * 3)
-            gdraw.line([(w / 2 - spread, ry), (w / 2 + spread, ry)], fill=(235, 160, 80, alpha), width=8)
-        ground = ground.filter(ImageFilter.GaussianBlur(radius=6))
-        img = Image.alpha_composite(img, ground)
+            gdraw.line([(w / 2 - spread, ry), (w / 2 + spread, ry)], fill=(*line, max(4, 90 - i * 3)), width=8)
+        img = Image.alpha_composite(img, ground.filter(ImageFilter.GaussianBlur(radius=6)))
 
-        architecture = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        adraw = ImageDraw.Draw(architecture)
-        for px_x in (140, w - 140):
-            adraw.rectangle((px_x - 36, int(h * 0.22), px_x + 36, int(h * 0.74)), fill=(8, 6, 10, 245))
-            adraw.rectangle((px_x - 44, int(h * 0.22), px_x + 44, int(h * 0.74)), outline=(190, 50, 45, 90), width=3)
-        adraw.rectangle((60, int(h * 0.22), w - 60, int(h * 0.22) + 44), fill=(8, 6, 10, 250))
-        architecture = architecture.filter(ImageFilter.GaussianBlur(radius=1.5))
-        img = Image.alpha_composite(img, architecture)
-
-        scroll = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        scdraw = ImageDraw.Draw(scroll)
-        sx1, sy1, sx2, sy2 = int(w * 0.28), int(h * 0.36), int(w * 0.72), int(h * 0.66)
-        scdraw.rounded_rectangle((sx1, sy1, sx2, sy2), radius=18, fill=(245, 220, 175, 32), outline=(255, 205, 130, 210), width=4)
-        scdraw.rectangle((sx1 - 26, sy1 - 14, sx1 + 6, sy2 + 14), fill=(22, 14, 12, 255), outline=(255, 190, 110, 220), width=3)
-        scdraw.rectangle((sx2 - 6, sy1 - 14, sx2 + 26, sy2 + 14), fill=(22, 14, 12, 255), outline=(255, 190, 110, 220), width=3)
-        for row in range(9):
-            ly = sy1 + 60 + row * 52
-            line_w = rng.randint(int((sx2 - sx1) * 0.42), int((sx2 - sx1) * 0.78))
-            scdraw.rounded_rectangle((sx1 + 54, ly, sx1 + 54 + line_w, ly + 10), radius=5, fill=(255, 215, 145, rng.randint(90, 200)))
-        glow_scroll = scroll.filter(ImageFilter.GaussianBlur(radius=18))
-        img = Image.alpha_composite(img, glow_scroll)
-        img = Image.alpha_composite(img, scroll)
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        getattr(self, f"_motif_{motif}")(ImageDraw.Draw(layer), w, h, rng, line)
+        img = Image.alpha_composite(img, layer.filter(ImageFilter.GaussianBlur(radius=18)))
+        img = Image.alpha_composite(img, layer)
 
         particles = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         pdraw = ImageDraw.Draw(particles)
@@ -250,12 +248,75 @@ class CinematicImageService:
             x = rng.gauss(w / 2, w * 0.22)
             y = rng.uniform(h * 0.15, h * 0.78)
             r = rng.uniform(1.2, 5.5)
-            a = rng.randint(35, 165)
-            pdraw.ellipse((x - r, y - r, x + r, y + r), fill=(255, 205, 135, a))
-        particles = particles.filter(ImageFilter.GaussianBlur(radius=1.4))
-        img = Image.alpha_composite(img, particles)
+            pdraw.ellipse((x - r, y - r, x + r, y + r), fill=(*line, rng.randint(35, 165)))
+        img = Image.alpha_composite(img, particles.filter(ImageFilter.GaussianBlur(radius=1.4)))
 
         raw_path = work_dir / "raw_plate_procedural.png"
         rgb = img.convert("RGB")
         rgb.save(raw_path)
-        return BasePlateResult(image=rgb, provider="procedural:cinematic_fallback", raw_path=raw_path)
+        return BasePlateResult(image=rgb, provider=f"procedural:{motif}", raw_path=raw_path)
+
+
+    # ---- motifs: each draws one glowing centrepiece onto an RGBA layer --------------------------------
+
+    @staticmethod
+    def _motif_scroll(d: ImageDraw.ImageDraw, w: int, h: int, rng: random.Random, c: tuple[int, int, int]) -> None:
+        x1, y1, x2, y2 = int(w * 0.28), int(h * 0.36), int(w * 0.72), int(h * 0.66)
+        d.rounded_rectangle((x1, y1, x2, y2), radius=18, fill=(*c, 32), outline=(*c, 210), width=4)
+        d.rectangle((x1 - 26, y1 - 14, x1 + 6, y2 + 14), fill=(22, 14, 12, 255), outline=(*c, 220), width=3)
+        d.rectangle((x2 - 6, y1 - 14, x2 + 26, y2 + 14), fill=(22, 14, 12, 255), outline=(*c, 220), width=3)
+        for row in range(9):
+            ly = y1 + 60 + row * 52
+            lw = rng.randint(int((x2 - x1) * 0.42), int((x2 - x1) * 0.78))
+            d.rounded_rectangle((x1 + 54, ly, x1 + 54 + lw, ly + 10), radius=5, fill=(*c, rng.randint(90, 200)))
+
+    @staticmethod
+    def _motif_orb(d: ImageDraw.ImageDraw, w: int, h: int, rng: random.Random, c: tuple[int, int, int]) -> None:
+        cx, cy = w / 2, h * 0.46
+        for i, r in enumerate((150, 250, 360, 480)):
+            d.ellipse((cx - r, cy - r * 0.35, cx + r, cy + r * 0.35), outline=(*c, 170 - i * 30), width=5)
+        d.ellipse((cx - 120, cy - 120, cx + 120, cy + 120), fill=(*c, 200))
+        d.ellipse((cx - 70, cy - 70, cx + 70, cy + 70), fill=(255, 250, 235, 230))
+
+    @staticmethod
+    def _motif_maze(d: ImageDraw.ImageDraw, w: int, h: int, rng: random.Random, c: tuple[int, int, int]) -> None:
+        cell, x0, y0, cols, rows = 110, int(w * 0.16), int(h * 0.30), 10, 10
+        for gy in range(rows + 1):
+            for gx in range(cols + 1):
+                x, y = x0 + gx * cell, y0 + gy * cell
+                if gx < cols and rng.random() < 0.55:
+                    d.line([(x, y), (x + cell, y)], fill=(*c, 190), width=7)
+                if gy < rows and rng.random() < 0.55:
+                    d.line([(x, y), (x, y + cell)], fill=(*c, 190), width=7)
+        d.ellipse((x0 + 4.5 * cell - 30, y0 + 9.5 * cell - 30, x0 + 4.5 * cell + 30, y0 + 9.5 * cell + 30), fill=(255, 250, 235, 230))
+
+    @staticmethod
+    def _motif_portal(d: ImageDraw.ImageDraw, w: int, h: int, rng: random.Random, c: tuple[int, int, int]) -> None:
+        cx, top, bottom, half = w / 2, h * 0.30, h * 0.74, w * 0.20
+        for i in range(5):
+            pad = i * 26
+            d.rounded_rectangle((cx - half - pad, top - pad, cx + half + pad, bottom), radius=int(half + pad),
+                                outline=(*c, 200 - i * 35), width=6)
+        d.rounded_rectangle((cx - half + 20, top + 20, cx + half - 20, bottom), radius=int(half - 20), fill=(*c, 150))
+        d.rounded_rectangle((cx - half * 0.45, top + 200, cx + half * 0.45, bottom), radius=int(half * 0.45), fill=(255, 248, 230, 200))
+
+    @staticmethod
+    def _motif_stairs(d: ImageDraw.ImageDraw, w: int, h: int, rng: random.Random, c: tuple[int, int, int]) -> None:
+        steps, x0, y0, sw_, sh_ = 8, int(w * 0.14), int(h * 0.72), int(w * 0.09), int(h * 0.045)
+        for i in range(steps):
+            x, y = x0 + i * sw_, y0 - i * sh_
+            d.rectangle((x, y - sh_, x + sw_ + 2, y0), fill=(10, 10, 16, 235), outline=(*c, 200), width=4)
+        tx, ty = x0 + steps * sw_, y0 - steps * sh_ - 40
+        d.ellipse((tx - 70, ty - 70, tx + 70, ty + 70), fill=(255, 250, 235, 230))
+        d.ellipse((tx - 150, ty - 150, tx + 150, ty + 150), outline=(*c, 160), width=6)
+
+    @staticmethod
+    def _motif_constellation(d: ImageDraw.ImageDraw, w: int, h: int, rng: random.Random, c: tuple[int, int, int]) -> None:
+        points = [(rng.uniform(w * 0.15, w * 0.85), rng.uniform(h * 0.22, h * 0.68)) for _ in range(14)]
+        for i, (x, y) in enumerate(points):
+            nearest = sorted(points, key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)[1:3]
+            for nx, ny in nearest:
+                d.line([(x, y), (nx, ny)], fill=(*c, 150), width=4)
+        for i, (x, y) in enumerate(points):
+            r = 26 if i % 4 == 0 else 14
+            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 250, 235, 230) if i % 4 == 0 else (*c, 230))

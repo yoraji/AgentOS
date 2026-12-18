@@ -11,6 +11,7 @@ across providers, so callers never branch on the provider.
 
 import asyncio
 import json
+import logging
 import re
 import weakref
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 from app.config import Settings, get_settings
 
 TModel = TypeVar("TModel", bound=BaseModel)
+logger = logging.getLogger(__name__)
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
 
@@ -66,6 +68,10 @@ def _extract_json_text(raw: str) -> str:
     return text
 
 
+class LLMFailureError(RuntimeError):
+    """The model is required (ALLOW_OFFLINE_FALLBACK=false) but is not configured or a call failed."""
+
+
 class LLMClient:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -76,7 +82,28 @@ class LLMClient:
 
     @property
     def available(self) -> bool:
-        return self.provider is not None
+        """True when a provider is configured. With offline fallback disabled, a missing provider raises."""
+        if self.provider is not None:
+            return True
+        if not self.settings.allow_offline_fallback:
+            raise LLMFailureError(
+                f"No LLM provider is configured (LLM_PROVIDER={self.settings.llm_provider!r}). "
+                "Set ANTHROPIC_API_KEY in .env; offline templates are disabled (ALLOW_OFFLINE_FALLBACK=false)."
+            )
+        return False
+
+    def offline_fallback(self, agent: str, exc: BaseException) -> None:
+        """Call where an agent would replace a failed model call with offline output.
+
+        Raises ``LLMFailureError`` unless ALLOW_OFFLINE_FALLBACK is on; otherwise logs and returns
+        so the caller can fall back.
+        """
+        if not self.settings.allow_offline_fallback:
+            raise LLMFailureError(
+                f"{agent}: the {self.provider} call failed ({type(exc).__name__}: {exc}). "
+                "Offline fallback is disabled (ALLOW_OFFLINE_FALLBACK=false)."
+            ) from exc
+        logger.warning("%s fell back to offline output after %s: %s", agent, type(exc).__name__, exc)
 
     async def complete_json(
         self,

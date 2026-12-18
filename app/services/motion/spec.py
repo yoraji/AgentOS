@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.services.motion.arc import Stage
+
 SceneKind = Literal["hook", "counter", "split", "icons", "arm", "flood", "text", "cta"]
 IconKind = Literal["heart", "sucker", "drop", "bolt", "star"]
 
@@ -21,6 +23,7 @@ class ReelScene(BaseModel):
     accent: str | None = Field(default=None, description="Hex color, e.g. #FF4D6D")
     mascot: Literal["octopus"] | None = None
     image: str | None = Field(default=None, description="Illustration file used as a moving backdrop (text and cta scenes)")
+    stage: Stage | None = Field(default=None, description="Emotional-arc stage; inferred from position when omitted")
     # counter
     value: float | None = None
     value_prefix: str = ""

@@ -750,8 +750,8 @@ class RevisionController:
                     max_tokens=700,
                     preprocess=lambda d: {**d, "visual_prompt": normalize_visual_prompt(d["visual_prompt"])} if isinstance(d.get("visual_prompt"), str) else d,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                self.llm.offline_fallback(f"RevisionController (beat {idx + 1})", exc)
         return self._offline_revise_beat(session, idx, beat, instruction)
 
     def _offline_revise_beat(self, session: RevisionSession, idx: int, beat: LessonBeat, instruction: str) -> LessonBeat:
@@ -829,8 +829,8 @@ class RevisionController:
                     max_tokens=600,
                 )
                 return normalize_visual_prompt(brief.prompt)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.llm.offline_fallback(f"RevisionController (scene prompt {idx + 1})", exc)
         return self._offline_revise_prompt(idx, beat, instruction)
 
     @staticmethod

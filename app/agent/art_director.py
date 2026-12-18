@@ -29,8 +29,8 @@ class LessonArtDirector:
                     max_tokens=800,
                 )
                 return self._enforce_composition(brief)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.llm.offline_fallback("ArtDirector (cover)", exc)
 
         return self._brief_from_scene(lesson.anime_background_prompt)
 
@@ -52,8 +52,8 @@ class LessonArtDirector:
                     )
                     briefs.append(self._enforce_composition(brief))
                     continue
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.llm.offline_fallback(f"ArtDirector (scene {len(briefs) + 1})", exc)
             briefs.append(self._brief_from_scene(beat.visual_prompt))
         return briefs
 

@@ -45,6 +45,7 @@ class QualityAgent:
             try:
                 checks = await self._check_with_ai(statements, graph)
             except Exception as exc:  # noqa: BLE001 - an unavailable checker must hold the script, not pass it
+                self.fact_checker.llm.offline_fallback("QualityAgent fact-check", exc)
                 notes.append(f"AI fact-check failed ({type(exc).__name__}); the script is held as a draft.")
         ai_checked = checks is not None
         if checks is None:

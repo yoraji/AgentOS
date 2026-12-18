@@ -17,7 +17,7 @@ TopicDiscovery ──▶ ResearchAgent ──▶ AudienceIntelligence ──▶ 
 ## Non-negotiable rules shared by all agents
 
 1. **Registered tools only:** agents call tools through `ToolRegistry` + `ToolExecutor` with Pydantic v2 `args_model` validation and timeouts. No shell, `eval`, or `exec` tools exist.
-2. **Offline-first:** every agent has a deterministic keyless path. Optional LLM/VLM/ASR/TTS backends degrade gracefully and report unavailable capabilities.
+2. **Claude required by default:** with `ALLOW_OFFLINE_FALLBACK=false` (the default), a missing text-LLM provider or a failed model call raises `LLMFailureError` naming the agent. Each agent's deterministic keyless path is used only when `ALLOW_OFFLINE_FALLBACK=true` (the test suite sets this). Optional VLM/ASR/TTS backends still degrade gracefully and report unavailable capabilities.
 3. **Factual integrity is independent of appeal:** `EvidenceGraph` verifies empirical statements per source. High audience or creative scores never relax factual checks.
 4. **Mandatory human approval:** no agent publishes content. Approved outputs always carry `publish_status="pending_human_approval"` (or `blocked_by_quality_gate`).
 5. **Provenance separation:** deterministic measurements, model interpretations, and improvement hypotheses are distinct types; missing capabilities are reported explicitly.

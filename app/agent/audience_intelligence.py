@@ -252,8 +252,8 @@ class AudienceIntelligence:
         if self.llm.available:
             try:
                 return await self._assess_llm(topic, brief, trend_signals, pillar_hint, preferred_hook)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.llm.offline_fallback("AudienceIntelligence", exc)
         return self.assess_offline(topic, brief, trend_signals, pillar_hint, preferred_hook)
 
     async def _assess_llm(

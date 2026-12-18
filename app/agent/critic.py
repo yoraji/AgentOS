@@ -4,6 +4,7 @@ from app.agent.educator_persona import LESSON_CRITIC_SYSTEM_PROMPT
 from app.agent.llm import LLMClient
 from app.config import Settings, get_settings
 from app.schemas import LessonBeatType, LessonCritique, LessonPackage
+from app.services.motion.arc import MAX_WPM, MIN_WPM, TARGET_WPM
 
 EMOJI_PATTERN = re.compile(
     "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF]"
@@ -51,7 +52,7 @@ class LessonCriticAgent:
             return heuristic
 
         prompt = (
-            f"Target duration: {target_duration_seconds} seconds (ideal total words: {round(target_duration_seconds * 2.25)}).\n"
+            f"Target duration: {target_duration_seconds} seconds (ideal total words: {round(target_duration_seconds * TARGET_WPM / 60)}).\n"
             f"Automated pre-check issues: {heuristic.issues or 'none'}\n\n"
             f"Draft lesson JSON:\n{lesson.model_dump_json(indent=2)}"
         )
@@ -63,7 +64,8 @@ class LessonCriticAgent:
                 temperature=0.2,
                 max_tokens=900,
             )
-        except Exception:
+        except Exception as exc:
+            self.llm.offline_fallback("Critic", exc)
             return heuristic
 
         merged_issues = list(dict.fromkeys(heuristic.issues + llm_review.issues))
@@ -87,7 +89,7 @@ class LessonCriticAgent:
         strengths: list[str] = []
 
         words = len(lesson.full_narration.split())
-        ideal_words = target_duration_seconds * 2.25
+        ideal_words = target_duration_seconds * TARGET_WPM / 60  # narration rule: 140-160 words per minute
         word_ratio = words / max(1.0, ideal_words)
 
         if 0.82 <= word_ratio <= 1.18:
@@ -100,7 +102,7 @@ class LessonCriticAgent:
         else:
             pacing_score = 5.0
             issues.append(f"Pacing mismatch: {words} words vs ideal {round(ideal_words)} for {target_duration_seconds}s.")
-            notes.append("Rewrite beats to match 2.25 spoken words per second.")
+            notes.append(f"Rewrite beats to match {MIN_WPM}-{MAX_WPM} spoken words per minute.")
 
         beat_types = [beat.beat_type for beat in lesson.beats]
         required_order = [LessonBeatType.HOOK, LessonBeatType.EXPLANATION, LessonBeatType.EXAMPLE, LessonBeatType.TAKEAWAY]

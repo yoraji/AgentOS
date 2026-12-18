@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.services import speech
+from app.services.motion.arc import (
+    HOOK_MAX_SECONDS, HOOK_MIN_SECONDS, MAX_WPM, MIN_WPM, STAGE_ACCENT, TARGET_WPM, default_stages,
+)
 from app.services.motion.spec import ReelScene, ReelSpec
 
 SAMPLE_RATE = speech.SAMPLE_RATE
@@ -15,6 +18,7 @@ TAIL_SECONDS = 0.38
 FINAL_TAIL_SECONDS = 1.1
 SILENCE_THRESHOLD = 250
 MAX_PAUSE_SECONDS = 0.30
+LOOSER_PAUSES = (MAX_PAUSE_SECONDS, 0.45, 0.6, 0.75)
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,8 @@ class TimedScene:
     accent: str
     words: list[Word] = field(default_factory=list)
     cues: list[float] = field(default_factory=list)  # absolute seconds
+    stage: str = "context"
+    voice_rate: int = 1
 
 
 @dataclass(frozen=True)
@@ -92,10 +98,12 @@ def _read_trimmed(path: Path) -> array:
     return data[: min(len(data), end + int(0.05 * SAMPLE_RATE))]
 
 
-def tighten_pauses(clip: array, marks: list[tuple[int, float]]) -> tuple[array, list[tuple[int, float]]]:
+def tighten_pauses(
+    clip: array, marks: list[tuple[int, float]], max_pause: float = MAX_PAUSE_SECONDS,
+) -> tuple[array, list[tuple[int, float]]]:
     """Shorten long pauses between sentences to keep the pace up, moving word marks to match."""
     block = int(0.02 * SAMPLE_RATE)
-    keep = int(MAX_PAUSE_SECONDS * SAMPLE_RATE)
+    keep = int(max_pause * SAMPLE_RATE)
     cuts: list[tuple[int, int]] = []  # removed sample ranges
     run_start: int | None = None
     for b0 in range(0, len(clip) + block, block):
@@ -121,27 +129,100 @@ def tighten_pauses(clip: array, marks: list[tuple[int, float]]) -> tuple[array, 
     return out, [(pos, shift(sec)) for pos, sec in marks]
 
 
+def _tail_bounds(index: int, count: int) -> tuple[float, float]:
+    if index == count - 1:
+        return 0.9, 1.6  # room to land the ending
+    if index == 0:
+        return 0.3, 0.7  # a short beat after the hook; slower speech beats dead air
+    return 0.22, 0.75
+
+
+def _duration_window(index: int, words: int) -> tuple[float, float]:
+    """Allowed scene length: the hook is held to 3-5 s, every other scene to 140-160 words per minute."""
+    low, high = words * 60 / MAX_WPM, words * 60 / MIN_WPM
+    if index == 0:  # 3-5 s, and also 140-160 wpm whenever both fit (hooks of about 7-13 words)
+        both = max(low, HOOK_MIN_SECONDS), min(high, HOOK_MAX_SECONDS)
+        return both if both[0] <= both[1] else (HOOK_MIN_SECONDS, HOOK_MAX_SECONDS)
+    return low, high
+
+
+def plan_scene(index: int, count: int, words: int, clip_seconds: float) -> tuple[float, int, float]:
+    """Pick the silence after a scene's voice so the scene meets its pace window.
+
+    Returns ``(tail_seconds, rate_change, miss_seconds)``: ``rate_change`` is +1 when the voice must speed up,
+    -1 when it must slow down, 0 when a tail fits; ``miss_seconds`` is how far outside the window it lands.
+    """
+    lo_tail, hi_tail = _tail_bounds(index, count)
+    low, high = _duration_window(index, words)
+    base = LEAD_SECONDS + clip_seconds
+    if base + hi_tail < low:
+        return hi_tail, -1, low - (base + hi_tail)
+    if base + lo_tail > high:
+        return lo_tail, +1, base + lo_tail - high
+    ideal = min(high, max(low, words * 60 / TARGET_WPM))
+    duration = min(base + hi_tail, max(base + lo_tail, ideal))
+    return duration - base, 0, 0.0
+
+
+def _voice_clips(spec: ReelSpec, work_dir: Path) -> tuple[list[array], list[list[tuple[int, float]]], list[int]]:
+    """Synthesize every scene, re-speaking scenes at a faster or slower voice rate until each fits its pace."""
+    texts = [scene.narration for scene in spec.scenes]
+    count = len(texts)
+    rates = [spec.voice_rate] * count
+    best: list[tuple[float, array, list[tuple[int, float]], int] | None] = [None] * count
+    pending = list(range(count))
+    tried: list[set[int]] = [set() for _ in range(count)]
+    for _ in range(5):
+        for rate in sorted({rates[i] for i in pending}):
+            group = [i for i in pending if rates[i] == rate]
+            paths = [work_dir / f"voice_{i}_r{rate}.wav" for i in group]
+            marks = speech.synthesize([texts[i] for i in group], paths, voice=spec.voice, rate=rate)
+            for i, path, scene_marks in zip(group, paths, marks, strict=True):
+                raw = _read_trimmed(path)
+                tried[i].add(rate)
+                # Too fast? First let the pauses between sentences breathe, as a narrator would,
+                # and only then slow the voice itself.
+                for max_pause in LOOSER_PAUSES:
+                    clip, moved = tighten_pauses(raw, scene_marks, max_pause)
+                    _, change, miss = plan_scene(i, count, len(texts[i].split()), len(clip) / SAMPLE_RATE)
+                    if change != -1:
+                        break
+                if best[i] is None or miss < best[i][0]:
+                    best[i] = (miss, clip, moved, rate)
+                # Stay within 2 steps of the base voice so the speaking speed never jumps audibly.
+                if change and (rate + change) not in tried[i] and abs(rate + change - spec.voice_rate) <= 2:
+                    rates[i] = rate + change
+        pending = [i for i in range(count) if rates[i] not in tried[i]]
+        if not pending:
+            break
+    chosen = [b for b in best if b is not None]
+    return [c[1] for c in chosen], [c[2] for c in chosen], [c[3] for c in chosen]
+
+
 def build_timeline(spec: ReelSpec, work_dir: Path) -> Timeline:
     work_dir.mkdir(parents=True, exist_ok=True)
     texts = [scene.narration for scene in spec.scenes]
+    count = len(texts)
     if speech.available():
-        paths = [work_dir / f"voice_{i}.wav" for i in range(len(texts))]
-        marks = speech.synthesize(texts, paths, voice=spec.voice, rate=spec.voice_rate)
-        tightened = [tighten_pauses(_read_trimmed(p), m) for p, m in zip(paths, marks, strict=True)]
-        clips = [clip for clip, _ in tightened]
-        marks = [m for _, m in tightened]
+        clips, marks, rates = _voice_clips(spec, work_dir)
         provider = "windows_sapi"
-    else:  # No local voice: keep the reel readable (captions + music) at a natural reading pace.
+    else:  # No local voice: keep the reel readable (captions + music) at the target pace.
         marks = [[] for _ in texts]
-        clips = [array("h", bytes(2 * int(SAMPLE_RATE * max(1.5, len(t) / 15.0)))) for t in texts]
+        rates = [spec.voice_rate] * count
+        clips = [
+            array("h", bytes(2 * int(SAMPLE_RATE * max(1.5, len(t.split()) * 60 / TARGET_WPM - LEAD_SECONDS - 0.4))))
+            for t in texts
+        ]
         provider = "silent"
 
+    stages = [scene.stage for scene in spec.scenes]
+    fallback_stages = default_stages(count)
     narration = array("h")
     scenes: list[TimedScene] = []
     for i, (scene, clip, scene_marks) in enumerate(zip(spec.scenes, clips, marks, strict=True)):
         start = len(narration) / SAMPLE_RATE
         voice_start = start + LEAD_SECONDS
-        tail = FINAL_TAIL_SECONDS if i == len(spec.scenes) - 1 else TAIL_SECONDS
+        tail, _, _ = plan_scene(i, count, len(scene.narration.split()), len(clip) / SAMPLE_RATE)
         narration.extend(array("h", bytes(2 * int(LEAD_SECONDS * SAMPLE_RATE))))
         narration.extend(clip)
         narration.extend(array("h", bytes(2 * int(tail * SAMPLE_RATE))))
@@ -149,13 +230,20 @@ def build_timeline(spec: ReelSpec, work_dir: Path) -> Timeline:
             Word(w.text, w.start + voice_start, w.end + voice_start)
             for w in time_words(scene.narration, scene_marks, len(clip) / SAMPLE_RATE)
         ]
+        stage = stages[i] or fallback_stages[i]
+        cues = resolve_cues(scene.cues, words)
+        if stage == "discovery" and not cues and words:
+            cues = [words[0].start]  # the reveal lands with a punch on its first word
+        accent = scene.accent or (STAGE_ACCENT[stage] if stages[i] else spec.palette[i % len(spec.palette)])
         scenes.append(TimedScene(
             spec=scene,
             start=start,
             end=len(narration) / SAMPLE_RATE,
-            accent=scene.accent or spec.palette[i % len(spec.palette)],
+            accent=accent,
             words=words,
-            cues=resolve_cues(scene.cues, words),
+            cues=cues,
+            stage=stage,
+            voice_rate=rates[i],
         ))
 
     narration_path = work_dir / "narration.wav"
