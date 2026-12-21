@@ -188,13 +188,25 @@ AgentOs/
 - **Reusable for 3.1:** `RevisionController` can reuse `ReActEngine`, `ToolRegistry`, `ToolExecutor`, and `StopController` directly with a revision-specific toolset and policy.
 
 ### 3.2 Research Agent & Reference Sources
+- **Multi-source route (default when Claude decides):** `discover` → `extract_evidence`, repeated until the completion criteria hold. Code: `app/agent/discovery/`; details: `docs/agents/ResearchAgent.md`.
+
+  ```
+  Claude (ReActEngine) ── discover ──► QueryPlanner / redundancy check ──► DiscoveryExecutor ──► 6 sources in parallel
+        ▲                                                                        │ partial results, cache, cooldowns
+        │ RESEARCH STATUS: gaps, useful next steps                               ▼
+        └── ResearchCompletionEvaluator ◄── DiscoverySession: normalize → deduplicate → EvidenceJudge.screen → assess
+        │
+        ├── extract_evidence ──► verbatim claims ──► EvidenceJudge.review ──► EvidenceGraph (+ provenance, independence, CONTRADICTS)
+        └── final ──► final_check (may send the agent back, at most twice in a row) ──► brief built from extracted evidence only
+  ```
+- The two single-source routes below remain available as tools, and the no-LLM policy used by the test suite still follows them.
 - **AI preprint route:** `search_arxiv` → `fetch_paper` → `extract_claims` → `assess_relevance`. Uses space-separated arXiv boolean queries (never literal `+`, which `httpx` encodes as `%2B`).
 - **General topic route:** `search_references` → `fetch_reference` → `extract_reference_claims` → `assess_relevance`. Queries OpenAlex (`has_abstract:true,is_retracted:false`), reconstructs abstracts from inverted indexes, and pins canonical DOIs for evergreen topics (e.g., Steel 2007 `10.1037/0033-2909.133.1.65`, Lally 2010 `10.1002/ejsp.674`).
 - **Budget-aware cross-checking:** at `max_iterations ≥ 7`, the offline policy fetches a second source when its rank clears the threshold.
 
 ### 3.3 Evidence Graph (`app/agent/evidence_graph.py`)
-- **Nodes:** `SOURCE`, `CLAIM`, `LIMITATION`, `STATEMENT`.
-- **Edges:** `REPORTS`, `LIMITS`, `CORROBORATES` (cross-URL similarity ≥ 0.38, matching polarity), `SUPPORTS`, `REFUTES`.
+- **Nodes:** `SOURCE`, `CLAIM`, `LIMITATION`, `STATEMENT`, and `CONTEXT` (GitHub/Hacker News; ignored by every fact check).
+- **Edges:** `REPORTS`, `LIMITS`, `CORROBORATES` (the model judged that two teams state the same result; without a model: cross-URL similarity ≥ 0.38, matching polarity), `CONTRADICTS` (two claims the model judged to disagree), `SUPPORTS`, `REFUTES`.
 - **Statement verification (`verify_statement`):**
   - Strict per-source number consistency (`stmt_numbers - node_numbers` → reject).
   - Polarity-conflict detection (capability hype vs failure evidence).

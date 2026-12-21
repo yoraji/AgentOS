@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from app.agent.llm import LLMFailureError
 from app.agent.react.registry import ToolRegistry
 from app.agent.react.state import ReActState
 
@@ -60,6 +61,8 @@ class ToolExecutor:
                 error=f"Tool '{tool_name}' timed out after {tool.timeout_seconds}s.",
                 latency_ms=(time.monotonic() - start) * 1000,
             )
+        except LLMFailureError:
+            raise  # A required model is down; that must stop the run, not look like a failed search.
         except Exception as exc:
             return ToolResult(
                 ok=False,

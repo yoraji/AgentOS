@@ -92,6 +92,44 @@ def _polarity_conflict(statement: str, evidence: str) -> bool:
     return bool(ev_words & FAILURE_CUES) and not stmt_reports_failure
 
 
+def evidence_confidence(
+    *,
+    independent_sources: int,
+    corroborated: int,
+    contradicted: int,
+    quality: float = 0.5,
+    coverage: float = 1.0,
+    critical_view: bool = False,
+    judged: bool = True,
+) -> tuple[float, list[str]]:
+    """How well the evidence that was found answers the topic, with the reasons.
+
+    ``independent_sources`` counts only teams whose claims answer the topic. The caps matter more than the sum: one
+    team, unconfirmed results or an open dispute cannot be made up for by good journals or many papers.
+    Below 0.65 the pipeline tells the writer to qualify the claims.
+    """
+    if independent_sources < 1:
+        return 0.2, ["No extracted claim answers the topic."]
+    score = 0.30 + 0.25 * quality + 0.06 * min(3, independent_sources) + 0.08 * coverage + 0.04 * critical_view
+    score += 0.15 * (corroborated > 0)
+    caps = [(0.95, "")]
+    reasons = [f"{independent_sources} independent source(s) answer the topic; best source quality {quality:.2f}."]
+    if corroborated:
+        reasons.append(f"{corroborated} claim(s) on the topic are confirmed by an independent source.")
+    if independent_sources < 2:
+        caps.append((0.55, "Only one independent source answers the topic."))
+    elif not corroborated:
+        caps.append((0.64, "No claim is confirmed by a second, independent source."))
+    if contradicted:
+        caps.append((0.60, "Sources contradict each other."))
+    if not judged:
+        caps.append((0.60, "Agreement was estimated from wording, not judged by a model."))
+    if coverage < 1:
+        reasons.append(f"{coverage:.0%} of the research questions are answered.")
+    reasons += [why for _, why in caps[1:]]
+    return round(min(score, *(cap for cap, _ in caps), 0.95), 2), reasons
+
+
 class EvidenceGraph:
     def __init__(self, data: EvidenceGraphData | None = None) -> None:
         self.data = data or EvidenceGraphData()
@@ -186,7 +224,9 @@ class EvidenceGraph:
         claims_map: dict[str, dict[str, Any]],
         relevance_map: dict[str, dict[str, Any]],
         sources_retrieved: int,
+        link_by_wording: bool = True,
     ) -> "EvidenceGraph":
+        """``link_by_wording=False`` leaves claim-to-claim links to the caller, who has judged them by meaning."""
         graph = cls()
         ordered_ids = list(claims_map.keys()) or list(fetched.keys())
         for idx, arxiv_id in enumerate(ordered_ids):
@@ -203,6 +243,7 @@ class EvidenceGraph:
                         "arxiv_id": arxiv_id,
                         "published": paper.get("published"),
                         "relevance": relevance_map.get(arxiv_id, {}).get("score", 0.75),
+                        **paper.get("provenance", {}),
                     },
                 )
             )
@@ -215,7 +256,10 @@ class EvidenceGraph:
                         node_type=EvidenceNodeType.CLAIM,
                         text=claim["claim"],
                         source_url=url,
-                        metadata={"kind": claim.get("kind", "capability"), "evidence": claim.get("evidence", claim["claim"])},
+                        metadata={
+                            "kind": claim.get("kind", "capability"), "evidence": claim.get("evidence", claim["claim"]),
+                            **({"answers": claim["answers"]} if "answers" in claim else {}),
+                        },
                     )
                 )
                 graph.add_edge(sid, cid, EvidenceRelation.REPORTS, 1.0, claim.get("evidence", ""))
@@ -234,7 +278,8 @@ class EvidenceGraph:
                     if sim >= 0.12:
                         graph.add_edge(lid, claim_node.id, EvidenceRelation.LIMITS, round(sim, 3), lim)
 
-        graph._link_corroborations()
+        if link_by_wording:
+            graph._link_corroborations()
         graph.data.metrics.sources_retrieved = sources_retrieved
         graph.data.metrics.sources_verified = len(fetched)
         graph.refresh_metrics()
@@ -254,14 +299,39 @@ class EvidenceGraph:
         if edge not in self.data.edges:
             self.data.edges.append(edge)
 
+    def link_claims(self, a: dict[str, Any], b: dict[str, Any], relation: EvidenceRelation, why: str = "") -> None:
+        """Connect two existing claim nodes both ways; a claim that is not in the graph is ignored."""
+        ids = [
+            next((n.id for n in self.data.nodes.values() if n.node_type == EvidenceNodeType.CLAIM
+                  and n.source_url == c["source_url"] and n.text == c["claim"]), None)
+            for c in (a, b)
+        ]
+        if ids[0] is None or ids[1] is None:
+            return
+        for x, y in ((ids[0], ids[1]), (ids[1], ids[0])):
+            if not any(e.source_id == x and e.target_id == y and e.relation == relation for e in self.data.edges):
+                self.add_edge(x, y, relation, 0.8, why)
+
+    @classmethod
+    def similar_claims(cls, a: str, b: str) -> bool:
+        """Shared wording with the same polarity: a rough sign of agreement, for use without a model."""
+        return cls._similarity(a, b) >= 0.38 and _has_negation(a) == _has_negation(b)
+
     def _link_corroborations(self) -> None:
         claims = [n for n in self.data.nodes.values() if n.node_type == EvidenceNodeType.CLAIM]
+        # Works by the same team share a group and cannot confirm each other. Absent for single-source runs.
+        groups = {
+            n.source_url: n.metadata.get("independence_group")
+            for n in self.data.nodes.values() if n.node_type == EvidenceNodeType.SOURCE
+        }
         for i, a in enumerate(claims):
             for b in claims[i + 1:]:
                 if a.source_url == b.source_url:
                     continue
-                sim = self._similarity(a.text, b.text)
-                if sim >= 0.38 and _has_negation(a.text) == _has_negation(b.text):
+                if groups.get(a.source_url) is not None and groups.get(a.source_url) == groups.get(b.source_url):
+                    continue
+                if self.similar_claims(a.text, b.text):
+                    sim = self._similarity(a.text, b.text)
                     self.add_edge(a.id, b.id, EvidenceRelation.CORROBORATES, round(sim, 3))
                     self.add_edge(b.id, a.id, EvidenceRelation.CORROBORATES, round(sim, 3))
 
@@ -411,15 +481,33 @@ class EvidenceGraph:
         unsupported = checked - supported
         grounded_urls = set().union(*self._statement_urls.values()) if self._statement_urls else set()
 
+        # Shown on each claim node, so a reader sees which findings a second source really confirms.
+        for claim in claims:
+            links = {
+                relation: sorted({
+                    self.data.nodes[e.target_id].source_url or e.target_id for e in self.data.edges
+                    if e.source_id == claim.id and e.relation == relation and e.target_id in self.data.nodes
+                })
+                for relation in (EvidenceRelation.CORROBORATES, EvidenceRelation.CONTRADICTS)
+            }
+            confirmed, disputed = links[EvidenceRelation.CORROBORATES], links[EvidenceRelation.CONTRADICTS]
+            claim.metadata.update(
+                verification="contested" if disputed else "corroborated" if confirmed else "single_source",
+                confirmed_by=confirmed, disputed_by=disputed,
+            )
+
         self.data.metrics.claims_extracted = len(claims)
         self.data.metrics.limitations_extracted = len(limitations)
         self.data.metrics.corroborated_claims = len(corroborated_ids)
+        self.data.metrics.contradicted_claims = len(
+            {e.source_id for e in self.data.edges if e.relation == EvidenceRelation.CONTRADICTS}
+        )
         self.data.metrics.cross_source_edges = len(cross_edges)
         self.data.metrics.statements_checked = checked
         self.data.metrics.supported_statements = supported
         self.data.metrics.unsupported_statements = unsupported
         self.data.metrics.unsupported_rate = round(unsupported / checked, 4) if checked else 0.0
-        self.data.metrics.verification_accuracy = round(supported / checked, 4) if checked else 1.0
+        self.data.metrics.verification_accuracy = round(supported / checked, 4) if checked else 0.0
         self.data.metrics.evidence_coverage = round(len(grounded_urls) / max(1, len({n.source_url for n in self.data.nodes.values() if n.node_type == EvidenceNodeType.SOURCE})), 4)
         self.data.metrics.mean_support_score = round(
             sum(self._statement_support.values()) / checked, 4

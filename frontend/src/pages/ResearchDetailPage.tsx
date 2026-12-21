@@ -52,6 +52,11 @@ export function ResearchDetailPage() {
             <span className="kv-key">Audience relevance</span><span className="kv-val">{brief.audience_relevance}</span>
             <span className="kv-key">Research confidence</span><span className="kv-val">{brief.confidence}</span>
           </div>
+          {(brief.confidence_reasons || []).length > 0 && (
+            <ul className="secondary" style={{ paddingLeft: 18, margin: '4px 0', fontSize: 12 }}>
+              {brief.confidence_reasons.map((r: string) => <li key={r}>{r}</li>)}
+            </ul>
+          )}
           <h3 className="field-label" style={{ marginTop: 14 }}>Content angles</h3>
           <ul className="secondary" style={{ paddingLeft: 18, margin: '4px 0' }}>
             {(brief.content_angles || []).map((a: string) => <li key={a}>{a}</li>)}

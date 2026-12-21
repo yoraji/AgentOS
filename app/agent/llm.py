@@ -4,6 +4,7 @@ Providers:
 - ``anthropic``: Claude via the official ``anthropic`` async SDK (pooled connections,
   built-in retries on 408/409/429/5xx, cached system prompt, effort control).
 - ``openai``: any OpenAI-compatible ``/chat/completions`` endpoint over a pooled httpx client.
+- ``gemini``: Google's OpenAI-compatible endpoint with its own key, so images and voice never use it.
 
 Every agent calls ``complete_json``; the contract (validate -> one repair retry) is identical
 across providers, so callers never branch on the provider.
@@ -68,8 +69,37 @@ def _extract_json_text(raw: str) -> str:
     return text
 
 
+GEMINI_MIN_RETRIES = 4  # The free tier is often briefly overloaded (503); with the waits below this covers ~45 s.
+MAX_RATE_LIMIT_WAIT_SECONDS = 65.0  # Free tiers count requests per minute, so one full window is enough.
+
+
+def _retry_delay(response: httpx.Response, attempt: int, base: float = 0.5) -> float | None:
+    """Seconds to wait before retrying, or None when waiting cannot help (daily quota spent)."""
+    backoff = min(base * 2**attempt, max(8.0, base * 8))
+    if response.status_code != 429:
+        return backoff
+    if re.search(r"PerDay|per day", response.text):
+        return None
+    stated = response.headers.get("retry-after", "")
+    if not re.fullmatch(r"\d+(?:\.\d+)?", stated):
+        # Google states the delay in the body: "retryDelay": "23s".
+        match = re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', response.text)
+        stated = match.group(1) if match else ""
+    delay = max(backoff, float(stated)) if stated else backoff
+    return delay if delay <= MAX_RATE_LIMIT_WAIT_SECONDS else None
+
+
 class LLMFailureError(RuntimeError):
     """The model is required (ALLOW_OFFLINE_FALLBACK=false) but is not configured or a call failed."""
+
+
+def _sign_in_error(provider: str | None) -> LLMFailureError:
+    names = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}
+    key = names.get(provider or "", "the API key")
+    return LLMFailureError(
+        f"Cannot sign in to {provider}: {key} is missing or was refused. Set a valid {key} in .env, "
+        "or choose another provider with LLM_PROVIDER (gemini or anthropic)."
+    )
 
 
 class LLMClient:
@@ -88,7 +118,7 @@ class LLMClient:
         if not self.settings.allow_offline_fallback:
             raise LLMFailureError(
                 f"No LLM provider is configured (LLM_PROVIDER={self.settings.llm_provider!r}). "
-                "Set ANTHROPIC_API_KEY in .env; offline templates are disabled (ALLOW_OFFLINE_FALLBACK=false)."
+                "Set ANTHROPIC_API_KEY (or GEMINI_API_KEY with LLM_PROVIDER=gemini) in .env; offline templates are disabled (ALLOW_OFFLINE_FALLBACK=false)."
             )
         return False
 
@@ -116,7 +146,7 @@ class LLMClient:
     ) -> TModel:
         provider = self.provider
         if provider is None:
-            raise RuntimeError("No LLM provider configured (set ANTHROPIC_API_KEY or OPENAI_API_KEY)")
+            raise RuntimeError("No LLM provider configured (set ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY)")
 
         def validate(raw_text: str) -> TModel:
             data = json.loads(_extract_json_text(raw_text))
@@ -158,20 +188,30 @@ class LLMClient:
         # Current Claude models reject sampling params (temperature/top_p), so `temperature` is
         # intentionally unused here; depth/speed is governed by ANTHROPIC_EFFORT instead.
         del temperature
+        import anthropic
+
         client = self._anthropic_client()
         system = (
             f"{system_prompt}\n\nRespond with a single valid JSON object only - "
             "no prose, no markdown code fences."
         )
-        response = await client.messages.create(
-            model=self.settings.anthropic_model,
-            # Thinking shares the max_tokens budget; leave headroom above the caller's output cap.
-            max_tokens=max(max_tokens * 4, 8000),
-            # Stable system prompt is cached across repeated agent calls (prefix match).
-            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            output_config={"effort": self.settings.anthropic_effort},
-            messages=[{"role": "user", "content": user_prompt}],
-        )
+        try:
+            response = await client.messages.create(
+                model=self.settings.anthropic_model,
+                # Thinking shares the max_tokens budget; leave headroom above the caller's output cap.
+                max_tokens=max(max_tokens * 4, 8000),
+                # Stable system prompt is cached across repeated agent calls (prefix match).
+                system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+                output_config={"effort": self.settings.anthropic_effort},
+                messages=[{"role": "user", "content": user_prompt}],
+            )
+        except anthropic.AuthenticationError as exc:
+            raise _sign_in_error("anthropic") from exc
+        except TypeError as exc:
+            # Without any credentials the SDK raises a bare TypeError about its "authentication method".
+            if "authentication" not in str(exc):
+                raise
+            raise _sign_in_error("anthropic") from exc
         if response.stop_reason == "refusal":
             details = getattr(response, "stop_details", None)
             category = getattr(details, "category", None)
@@ -192,8 +232,17 @@ class LLMClient:
         return client
 
     async def _call_openai(self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int) -> str:
+        s = self.settings
+        retries, backoff_base = s.llm_max_retries, 0.5
+        if self.provider == "gemini":
+            retries, backoff_base = max(retries, GEMINI_MIN_RETRIES), 3.0
+            base_url, api_key, model = s.gemini_base_url, s.gemini_api_key, s.gemini_model
+            # Thinking shares the max_tokens budget; leave headroom above the caller's output cap.
+            max_tokens = max(max_tokens * 4, 8000)
+        else:
+            base_url, api_key, model = s.openai_base_url, s.openai_api_key, s.openai_model
         payload = {
-            "model": self.settings.openai_model,
+            "model": model,
             "response_format": {"type": "json_object"},
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -202,23 +251,38 @@ class LLMClient:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        headers = {"Authorization": f"Bearer {self.settings.openai_api_key}"}
+        headers = {"Authorization": f"Bearer {api_key}"}
         client = self._openai_client()
-        url = f"{self.settings.openai_base_url}/chat/completions"
+        url = f"{base_url}/chat/completions"
         last_exc: Exception | None = None
-        for attempt in range(self.settings.llm_max_retries + 1):
+        for attempt in range(retries + 1):
+            delay: float | None = min(backoff_base * 2**attempt, 8.0)
             try:
                 response = await client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
-                return response.json()["choices"][0]["message"]["content"]
+                choice = response.json()["choices"][0]
+                text = choice["message"].get("content")
+                if text:
+                    return text
+                reason = choice.get("finish_reason")
+                last_exc = RuntimeError(f"{model} returned no text (finish_reason={reason})")
+                # An empty answer that claims to be finished is a glitch; a cut-off or blocked one would repeat.
+                if reason != "stop" or attempt == retries:
+                    raise last_exc
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code
-                if not (code in (408, 409, 429) or code >= 500) or attempt == self.settings.llm_max_retries:
+                # Google answers an invalid key with 400 instead of 401.
+                if code == 401 or (code == 400 and "API key not valid" in exc.response.text):
+                    raise _sign_in_error(self.provider) from exc
+                if not (code in (408, 409, 429) or code >= 500) or attempt == retries:
+                    raise
+                delay = _retry_delay(exc.response, attempt, backoff_base)
+                if delay is None:
                     raise
                 last_exc = exc
             except (httpx.TransportError, httpx.TimeoutException) as exc:
-                if attempt == self.settings.llm_max_retries:
+                if attempt == retries:
                     raise
                 last_exc = exc
-            await asyncio.sleep(min(0.5 * 2**attempt, 8.0))
-        raise RuntimeError("OpenAI request failed") from last_exc
+            await asyncio.sleep(delay)
+        raise RuntimeError(f"{model} request failed") from last_exc

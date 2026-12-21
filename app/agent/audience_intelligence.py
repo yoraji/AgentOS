@@ -163,9 +163,12 @@ def compute_evidence_score(
     reasons: list[str] = []
     risks: list[str] = []
 
+    # Papers by one team, or papers that do not answer the topic, are not independent support. 0 = not measured.
+    if em and em.independent_sources:
+        verified = min(verified, em.independent_sources)
     if verified >= 2:
         score += 2.6
-        reasons.append(f"{verified} independent sources verified.")
+        reasons.append(f"{verified} sources verified.")
     elif verified == 1:
         score += 1.8
         reasons.append("1 primary source verified; cross-checking with a second source would strengthen it.")
@@ -280,6 +283,8 @@ class AudienceIntelligence:
             f"Assess this topic:\n{payload}",
             temperature=0.35,
             max_tokens=1200,
+            # Recomputed below; a model answering on a 0-10 scale must not fail the whole run.
+            preprocess=lambda d: {**d, "confidence": 0.5},
         )
         pillar = pillar_hint or draft.content_pillar
         trend_score = self._trend_score(trend) if trend else None

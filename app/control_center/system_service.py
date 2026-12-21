@@ -66,6 +66,7 @@ class SystemService:
             provider_keys_configured={
                 "openai": bool(self.settings.openai_api_key),
                 "anthropic": bool(self.settings.anthropic_api_key),
+                "gemini": bool(self.settings.gemini_api_key),
                 "elevenlabs": bool(self.settings.elevenlabs_api_key and self.settings.elevenlabs_voice_id),
                 "creative_vision": bool(self.settings.creative_vision_model and self.settings.openai_api_key),
                 "creative_asr": bool(self.settings.creative_asr_model and self.settings.openai_api_key),
@@ -171,7 +172,19 @@ class SystemService:
         last_success = next((e.timestamp for e in tool_events if e.event_type == "tool.execution_completed"), None)
         failures = [e for e in events if e.event_type == "tool.execution_failed"]
         claude_active = self.settings.active_llm_provider == "anthropic"
+        gemini_active = self.settings.active_llm_provider == "gemini"
         return [
+            {
+                "provider_id": "google_gemini",
+                "name": "Google Gemini (text LLM)",
+                "configured": gemini_active,
+                "availability": "configured_unverified" if gemini_active else "not_configured",
+                "models": {"chat": self.settings.gemini_model},
+                "api_key": "[REDACTED]" if self.settings.gemini_api_key else None,
+                "last_successful_tool_at": last_success if gemini_active else None,
+                "recent_tool_failures": len(failures) if gemini_active else 0,
+                "cost_tracking": "unavailable",
+            },
             {
                 "provider_id": "anthropic_claude",
                 "name": "Anthropic Claude (text LLM)",

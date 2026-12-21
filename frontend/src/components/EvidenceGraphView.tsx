@@ -12,6 +12,7 @@ const NODE_COLORS: Record<string, string> = {
   claim: '#36c98e',
   limitation: '#e5ab3e',
   statement: '#7c6cf0',
+  context: '#9aa5b8',
 };
 
 const EDGE_COLORS: Record<string, string> = {
@@ -20,6 +21,14 @@ const EDGE_COLORS: Record<string, string> = {
   limits: '#e5ab3e',
   supports: '#36c98e',
   refutes: '#ef5f6f',
+  contradicts: '#ef5f6f',
+};
+
+// Says on each claim whether a second, independent source reports the same.
+const VERIFICATION_LABELS: Record<string, string> = {
+  corroborated: ' · CONFIRMED',
+  contested: ' · DISPUTED',
+  single_source: ' · ONE SOURCE',
 };
 
 export function EvidenceGraphView({ graph }: { graph: Graph }) {
@@ -83,7 +92,7 @@ export function EvidenceGraphView({ graph }: { graph: Graph }) {
                 stroke={color}
                 strokeOpacity={0.45}
                 strokeWidth={Math.max(1, edge.score * 2.5)}
-                strokeDasharray={edge.relation === 'refutes' ? '4 3' : undefined}
+                strokeDasharray={edge.relation === 'refutes' || edge.relation === 'contradicts' ? '4 3' : undefined}
                 markerEnd="url(#arrow)"
               >
                 <title>{`${edge.relation} (${edge.score.toFixed(2)}): ${edge.evidence}`}</title>
@@ -114,7 +123,7 @@ export function EvidenceGraphView({ graph }: { graph: Graph }) {
                   strokeWidth={isSelected ? 2 : 1}
                 />
                 <text y={-10} textAnchor="middle" fill={color} fontSize={9.5} fontWeight={600}>
-                  {node.node_type.toUpperCase()}
+                  {node.node_type.toUpperCase()}{VERIFICATION_LABELS[String(node.metadata?.verification)] ?? ''}
                 </text>
                 <text y={7} textAnchor="middle" fill="#e9edf5" fontSize={9.5}>
                   {truncate(node.text, 34)}

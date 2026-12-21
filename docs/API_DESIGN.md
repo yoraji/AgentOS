@@ -74,7 +74,7 @@ Runs `ContentOrchestrator` (optionally discovering a topic first).
 Runs `ResearchAgent` (ReAct) only.
 
 - **Request (`ResearchRequest`):** `{"task": "...", "max_iterations": 8}` (`task` 5–400 chars; `max_iterations` 2–10).
-- **Response `200` (`ResearchResponse`):** `brief: ResearchBrief`, `stop_reason`, `iterations`, `trace: list[dict]`, `evidence_metrics: EvidenceMetrics | null`.
+- **Response `200` (`ResearchResponse`):** `brief: ResearchBrief`, `stop_reason`, `iterations`, `trace: list[dict]`, `evidence_metrics: EvidenceMetrics | null`, `discovery: dict | null` (questions, completion criteria, search log, per-source latency; `null` when only single-source tools ran).
 
 ---
 

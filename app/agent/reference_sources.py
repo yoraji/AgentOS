@@ -5,7 +5,7 @@ from typing import Any
 import httpx
 
 from app.agent.audience_intelligence import AudienceIntelligence, classify_pillar
-from app.agent.evidence_graph import EvidenceGraph
+from app.agent.evidence_graph import EvidenceGraph, evidence_confidence
 from app.agent.react.state import ReActState
 from app.schemas import ContentPillar, ResearchBrief, ResearchSource, VerifiedClaim
 
@@ -228,10 +228,19 @@ FINDING_PATTERN = re.compile(
 # ...as opposed to what it set out to do, which tells a viewer nothing.
 AIM_PATTERN = re.compile(
     r"^(?:to|in order to) (?:investigate|determine|examine|assess|explore|test|quantify|understand|evaluate|summari[sz]e)\b"
-    r"|\bwe (?:also |finally )?(?:discuss|explore|analy[sz]e|compare|investigate|review|propose|present|introduce|develop|advocate|summari[sz]e)\b"
+    r"|\bwe (?:suggest|recommend) (?!that\b)|\bwe (?:attempt|aim|seek|sought) to\b"
+    r"|\bwe (?:also |finally |then )?(?:discuss|explore|analy[sz]e|compare|investigate|review|propose|present|introduce|develop|advocate|summari[sz]e)\b"
     r"|\bthis (?:paper|article|review|study) (?:reviews|examines|discusses|provides|calculates|constructs|investigates|aims|explores|proposes|presents)\b"
     r"|\b(?:was|were|is|are|be) (?:examined|reviewed|discussed|explained|conducted|investigated|proposed|assessed)\b"
     r"|\bperformed an? |\bfuture (?:research|work)\b|^(?:purpose|objectives?|aims?|background|copyright)\b",
+    re.I,
+)
+
+# Figure captions and descriptions of materials or participants hold numbers, but report no result.
+DESCRIPTION_PATTERN = re.compile(
+    r"\bstained with\b|\bscale bars?\b|\bmagnification\b|^(?:fig(?:ure|\.)?|table) ?\d"
+    r"|\b(?:mean|median|average) age\b|\baged? (?:range|between|from|\d)|\b\d+ ?(?:-|–|to) ?\d+ years (?:old|of age)\b"
+    r"|\b(?:participants|patients|subjects|volunteers|samples?) (?:were|was) (?:recruited|enrolled|randomi[sz]ed|collected|selected)\b",
     re.I,
 )
 
@@ -257,7 +266,7 @@ def finding_strength(sentence: str) -> int:
     """Positive for a reported result, negative for a statement of aims or methods."""
     score = min(3, len(FINDING_PATTERN.findall(sentence)))
     score += 1 if score and re.search(r"\d", sentence) else 0
-    return score - (3 if AIM_PATTERN.search(sentence) else 0)
+    return score - (3 if AIM_PATTERN.search(sentence) or DESCRIPTION_PATTERN.search(sentence) else 0)
 
 
 def _topic_words(text: str) -> set[str]:
@@ -326,8 +335,8 @@ def _normalize_work(work: dict[str, Any]) -> dict[str, Any] | None:
     if len(abstract) < 80:
         return None
     openalex_id = str(work.get("id", "")).rstrip("/").split("/")[-1]
-    doi = work.get("doi") or work.get("primary_location", {}).get("landing_page_url") or work.get("id", "")
     primary = work.get("primary_location") or {}
+    doi = work.get("doi") or primary.get("landing_page_url") or work.get("id", "")
     source = primary.get("source") or {}
     authors = [
         a.get("author", {}).get("display_name", "")
@@ -350,32 +359,37 @@ def _normalize_work(work: dict[str, Any]) -> dict[str, Any] | None:
         "cited_by_count": int(work.get("cited_by_count") or 0),
         "categories": concepts,
         "is_retracted": bool(work.get("is_retracted", False)),
+        "doi": work.get("doi"),
+        "work_type": work.get("type"),
+        "source_type": source.get("type"),
     }
 
 
-OPENALEX_RETRY_STATUSES = {429, 500, 502, 503, 504}
-OPENALEX_MAX_ATTEMPTS = 4
-OPENALEX_MAX_BACKOFF_SECONDS = 8.0
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 4
+MAX_BACKOFF_SECONDS = 8.0
 
 
-async def _openalex_get(client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+async def get_with_retry(
+    client: httpx.AsyncClient, url: str, attempts: int = MAX_ATTEMPTS, **kwargs: Any
+) -> httpx.Response:
     """GET with bounded backoff on rate limits / transient failures (honors Retry-After)."""
-    for attempt in range(OPENALEX_MAX_ATTEMPTS):
-        last = attempt == OPENALEX_MAX_ATTEMPTS - 1
+    for attempt in range(attempts):
+        last = attempt == attempts - 1
         try:
             response = await client.get(url, **kwargs)
         except (httpx.TransportError, httpx.TimeoutException):
             if last:
                 raise
-            await asyncio.sleep(min(1.0 * 2**attempt, OPENALEX_MAX_BACKOFF_SECONDS))
+            await asyncio.sleep(min(1.0 * 2**attempt, MAX_BACKOFF_SECONDS))
             continue
-        if response.status_code not in OPENALEX_RETRY_STATUSES or last:
+        if response.status_code not in RETRY_STATUSES or last:
             return response
         try:
             delay = float(response.headers.get("retry-after", ""))
         except ValueError:
             delay = 1.0 * 2**attempt
-        if delay > OPENALEX_MAX_BACKOFF_SECONDS:
+        if delay > MAX_BACKOFF_SECONDS:
             return response  # e.g. exhausted daily budget: waiting won't help, fail fast
         await asyncio.sleep(max(0.0, delay))
     raise RuntimeError("unreachable")
@@ -395,17 +409,17 @@ async def query_openalex(
         headers["Authorization"] = f"Bearer {api_key}"
     async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
         if doi:
-            response = await _openalex_get(client, f"{OPENALEX_API}/https://doi.org/{doi}", headers=headers)
+            response = await get_with_retry(client, f"{OPENALEX_API}/https://doi.org/{doi}", headers=headers)
             if response.status_code == 200:
                 normalized = _normalize_work(response.json())
                 return [normalized] if normalized else []
             return []
         if work_id:
-            response = await _openalex_get(client, f"{OPENALEX_API}/{work_id}", headers=headers)
+            response = await get_with_retry(client, f"{OPENALEX_API}/{work_id}", headers=headers)
             response.raise_for_status()
             normalized = _normalize_work(response.json())
             return [normalized] if normalized else []
-        response = await _openalex_get(
+        response = await get_with_retry(
             client,
             OPENALEX_API,
             params={"search": query, "per-page": max_results, "filter": "has_abstract:true,is_retracted:false"},
@@ -431,7 +445,9 @@ def extract_reference_claims(abstract: str, url: str) -> dict[str, Any]:
     return {"claims": claims, "limitations": limitations}
 
 
-def build_reference_brief(task: str, state: ReActState, primary_id: str | None = None) -> ResearchBrief:
+def build_reference_brief(
+    task: str, state: ReActState, primary_id: str | None = None, link_by_wording: bool = True
+) -> ResearchBrief:
     fetched: dict[str, dict[str, Any]] = state.artifacts.get("fetched_refs", {})
     claims_map: dict[str, dict[str, Any]] = dict(state.artifacts.get("ref_claims", {}))
     relevance_map: dict[str, dict[str, Any]] = state.artifacts.get("relevance", {})
@@ -511,16 +527,6 @@ def build_reference_brief(task: str, state: ReActState, primary_id: str | None =
     venue = primary.get("venue", "peer-reviewed research")
     rel_text = f"Grounded in {venue} ({year}), relevant to a general audience curious about {pillar.value.replace('_', ' ')}."
 
-    confidence = 0.74
-    if primary_id in fetched:
-        confidence += 0.08
-    if len(claims) >= 2:
-        confidence += 0.06
-    if limitations:
-        confidence += 0.04
-    if len(claims_map) >= 2:
-        confidence += 0.04
-
     title = f"{short_name[:58]}: What the Research Actually Shows"
     summary = primary["abstract"][:650]
 
@@ -534,7 +540,7 @@ def build_reference_brief(task: str, state: ReActState, primary_id: str | None =
         audience_relevance=rel_text,
         content_angles=angles[:3],
         suggested_hook=hook[:120],
-        confidence=round(min(0.96, confidence), 2),
+        confidence=0.0,  # Set below, once the graph shows what is confirmed.
     )
     all_refs = {r["reference_id"]: r for r in state.artifacts.get("references", [])}
     all_refs.update(fetched)
@@ -543,10 +549,13 @@ def build_reference_brief(task: str, state: ReActState, primary_id: str | None =
         claims_map=claims_map,
         relevance_map=relevance_map,
         sources_retrieved=len(state.artifacts.get("references", [])),
+        link_by_wording=link_by_wording,
     )
     graph.data.metrics.sources_verified = len(fetched) if fetched else (1 if primary_id in all_refs else 0)
     brief.evidence_graph = graph.data
     brief.evidence_metrics = graph.refresh_metrics()
-    if brief.evidence_metrics.corroborated_claims > 0:
-        brief.confidence = round(min(0.97, brief.confidence + 0.03), 2)
+    brief.confidence, brief.confidence_reasons = evidence_confidence(
+        independent_sources=len(sources), corroborated=brief.evidence_metrics.corroborated_claims,
+        contradicted=brief.evidence_metrics.contradicted_claims, judged=False,
+    )
     return brief

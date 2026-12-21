@@ -12,13 +12,17 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
     openai_tts_voice: str = "onyx"
 
-    # Text LLM provider: auto | anthropic | openai | offline
-    # auto -> Claude when ANTHROPIC_API_KEY is set, else OpenAI when OPENAI_API_KEY is set, else offline.
+    # Text LLM provider: auto | anthropic | openai | gemini | offline
+    # auto -> the first of Claude, OpenAI and Gemini that has a key, else offline.
     llm_provider: str = "auto"
     anthropic_api_key: str | None = None
     anthropic_model: str = "claude-opus-5-5"
     # Claude effort: low | medium | high | xhigh | max (lower = faster/cheaper)
     anthropic_effort: str = "medium"
+    # Google Gemini (has a free tier). Text only: images and voice never use this key.
+    gemini_api_key: str | None = None
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    gemini_model: str = "gemini-3.5-flash-lite"
     llm_timeout_seconds: float = 120.0
     llm_max_retries: int = 2
     # False: a missing provider or a failed model call stops the run with an error naming the agent.
@@ -28,6 +32,10 @@ class Settings(BaseSettings):
     # Free key from https://help.openalex.org/api/authentication/ - without it, requests share a
     # small per-IP daily budget and research fails with 429 once it is spent.
     openalex_api_key: str | None = None
+    # Optional free key; without it Semantic Scholar shares one global rate limit and often answers 429.
+    semantic_scholar_api_key: str | None = None
+    # Successful discovery searches are reused from output/.discovery_cache for this long; 0 disables the cache.
+    discovery_cache_hours: float = 24.0
 
     elevenlabs_api_key: str | None = None
     elevenlabs_voice_id: str | None = None
@@ -74,19 +82,23 @@ class Settings(BaseSettings):
 
     @property
     def active_llm_provider(self) -> str | None:
-        """Resolved text-LLM provider ("anthropic" | "openai") or None when running offline."""
+        """Resolved text-LLM provider ("anthropic" | "openai" | "gemini") or None when running offline."""
         choice = (self.llm_provider or "auto").strip().lower()
         if choice == "anthropic":
             # Explicit opt-in: the SDK may also resolve credentials from ANTHROPIC_AUTH_TOKEN or an `ant auth` profile.
             return "anthropic"
         if choice == "openai":
             return "openai" if self.openai_api_key else None
+        if choice == "gemini":
+            return "gemini" if self.gemini_api_key else None
         if choice == "offline":
             return None
         if self.anthropic_api_key:
             return "anthropic"
         if self.openai_api_key:
             return "openai"
+        if self.gemini_api_key:
+            return "gemini"
         return None
 
     @property
@@ -96,6 +108,8 @@ class Settings(BaseSettings):
             return self.anthropic_model
         if provider == "openai":
             return self.openai_model
+        if provider == "gemini":
+            return self.gemini_model
         return None
 
 

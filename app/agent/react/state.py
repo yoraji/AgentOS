@@ -16,6 +16,8 @@ class ReActStep(BaseModel):
     action: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     observation: str = ""
+    # The part of ``observation`` that the next observation replaces, e.g. a progress report.
+    status_text: str = ""
     status: str = "pending"
     latency_ms: float = 0.0
 
@@ -28,18 +30,29 @@ class ReActState(BaseModel):
     iterations: int = 0
     stop_reason: str | None = None
 
-    def history_text(self, max_steps: int = 8) -> str:
+    def history_text(self, max_steps: int = 12) -> str:
         if not self.steps:
             return "No actions taken yet."
         recent = self.steps[-max_steps:]
         lines: list[str] = []
         for step in recent:
+            observation = step.observation
+            if step.status_text and step is not recent[-1]:
+                # An old progress report next to the current one reads as if both were true.
+                observation = observation.replace(step.status_text, "[older status removed]", 1)
             if step.action:
                 lines.append(
                     f"Step {step.index} | Thought: {step.thought}\n"
                     f"Action: {step.action}({step.arguments})\n"
-                    f"Observation [{step.status}]: {step.observation}"
+                    f"Observation [{step.status}]: {observation}"
                 )
+            elif step.status == "rejected":
+                lines.append(
+                    f"Step {step.index} | You tried to finish, and the final answer was NOT accepted. "
+                    f"Your reason was: {step.thought}\nObservation [rejected]: {observation}"
+                )
+            elif step.status == "error":
+                lines.append(f"Step {step.index} | Observation [error]: {observation}")
             else:
-                lines.append(f"Step {step.index} | Final: {step.observation}")
+                lines.append(f"Step {step.index} | Final: {observation}")
         return "\n\n".join(lines)

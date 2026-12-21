@@ -5,9 +5,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from app.agent.evidence_graph import EvidenceGraph
+from app.agent.discovery.session import DiscoverArgs, DiscoveryToolkit, ExtractEvidenceArgs
+from app.agent.evidence_graph import EvidenceGraph, evidence_confidence
 from app.agent.react import ReActEngine, ReActState, ToolRegistry
 from app.agent.react.engine import CancelCheck, ReActEventCallback
 from app.agent.react.state import ReActDecision
@@ -16,6 +17,7 @@ from app.agent.reference_sources import (
     extract_reference_claims,
     filter_references,
     finding_strength,
+    get_with_retry,
     is_on_topic,
     is_arxiv_task,
     match_evergreen,
@@ -87,19 +89,9 @@ async def _query_arxiv(
         params["sortOrder"] = "descending"
 
     headers = {"User-Agent": "AgentOs-ResearchAgent/1.0 (educational content research)"}
-    response: httpx.Response | None = None
     async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        for attempt in range(2):
-            try:
-                response = await client.get(ARXIV_API, params=params, headers=headers)
-                response.raise_for_status()
-                break
-            except (httpx.TransportError, httpx.TimeoutException):
-                if attempt == 1:
-                    raise
-                await asyncio.sleep(2.5)
-    if response is None:
-        raise RuntimeError("arXiv request did not complete")
+        response = await get_with_retry(client, ARXIV_API, params=params, headers=headers)
+        response.raise_for_status()
 
     root = ET.fromstring(response.text)
     papers: list[dict[str, Any]] = []
@@ -123,6 +115,7 @@ async def _query_arxiv(
                     for a in entry.findall("a:author", ATOM_NS)
                 ][:4],
                 "categories": [c.attrib.get("term", "") for c in entry.findall("a:category", ATOM_NS)][:4],
+                "doi": entry.findtext("arxiv:doi", default=None, namespaces=ATOM_NS),
             }
         )
     return papers
@@ -154,7 +147,8 @@ async def search_arxiv(args: dict[str, Any], state: ReActState) -> dict[str, Any
         await asyncio.sleep(1.5)
         papers = await _query_arxiv("cat:cs.AI AND (all:agent OR all:reasoning)", None, args["max_results"])
 
-    state.artifacts["papers"] = papers
+    found = {p["arxiv_id"] for p in papers}
+    state.artifacts["papers"] = papers + [p for p in state.artifacts.get("papers") or [] if p["arxiv_id"] not in found]
     state.artifacts["search_query"] = search_query
     lines = [f"Found {len(papers)} recent arXiv papers (query: {search_query}):"]
     for p in papers:
@@ -278,11 +272,14 @@ async def search_references(args: dict[str, Any], state: ReActState) -> dict[str
         if simpler:
             await asyncio.sleep(0.4)
             refs = filter_references(state.task, await query_openalex(simpler, None, args["max_results"]))
-    state.artifacts["references"] = refs
+    found = {r["reference_id"] for r in refs}
+    state.artifacts["references"] = refs + [
+        r for r in state.artifacts.get("references") or [] if r["reference_id"] not in found
+    ]
     state.artifacts["reference_query"] = query
     if not refs:
         return {"summary": f"No OpenAlex references with abstracts found for '{query}'.", "count": 0, "references": []}
-    lines = [f"Found {len(refs)} peer-reviewed references (query: {query}):"]
+    lines = [f"Found {len(refs)} scholarly references (query: {query}):"]
     for r in refs:
         lines.append(f"- [{r['reference_id']}] {r['title']} ({r['published']}, cited {r['cited_by_count']}x)")
     return {"summary": "\n".join(lines), "count": len(refs), "references": refs}
@@ -480,6 +477,7 @@ class ResearchOfflinePolicy:
                 )
 
         brief = build_brief_from_state(state, pid)
+        state.artifacts["grounded_brief"] = brief
         return ReActDecision(
             thought=f"I have {len(claims_map)} verified source(s) with abstract-supported claims in the Evidence Graph. Task complete.",
             final=brief.model_dump(),
@@ -555,6 +553,7 @@ class ResearchOfflinePolicy:
                 )
 
         brief = build_reference_brief(state.task, state, rid)
+        state.artifacts["grounded_brief"] = brief
         return ReActDecision(
             thought=f"I have {len(claims_map)} verified reference(s) with verbatim findings in the Evidence Graph. Task complete.",
             final=brief.model_dump(),
@@ -650,16 +649,6 @@ def build_brief_from_state(state: ReActState, arxiv_id: str | None = None) -> Re
     angles = _make_angles(clean_title, claims, limitations)
 
     primary_cat = paper["categories"][0] if paper["categories"] else "cs.AI"
-    confidence = 0.72
-    if arxiv_id in fetched:
-        confidence += 0.08
-    if claims:
-        confidence += 0.08
-    if limitations:
-        confidence += 0.04
-    if relevance["score"] >= 0.75:
-        confidence += 0.04
-
     short_name = clean_title.split(":")[0].strip()
     if short_name.lower().startswith("from ") and " to " in short_name.lower():
         short_name = short_name.split(" to ", 1)[1]
@@ -674,7 +663,7 @@ def build_brief_from_state(state: ReActState, arxiv_id: str | None = None) -> Re
         audience_relevance=relevance["audience_relevance"],
         content_angles=angles,
         suggested_hook=hook[:120],
-        confidence=round(min(0.98, confidence), 2),
+        confidence=0.0,  # Set below, once the graph shows what is confirmed.
     )
     all_papers = {p["arxiv_id"]: p for p in state.artifacts.get("papers", [])}
     all_papers.update(fetched)
@@ -687,8 +676,10 @@ def build_brief_from_state(state: ReActState, arxiv_id: str | None = None) -> Re
     graph.data.metrics.sources_verified = len(fetched) if fetched else (1 if arxiv_id in all_papers else 0)
     brief.evidence_graph = graph.data
     brief.evidence_metrics = graph.refresh_metrics()
-    if brief.evidence_metrics.corroborated_claims > 0:
-        brief.confidence = round(min(0.98, brief.confidence + 0.03), 2)
+    brief.confidence, brief.confidence_reasons = evidence_confidence(
+        independent_sources=len(sources), corroborated=brief.evidence_metrics.corroborated_claims,
+        contradicted=brief.evidence_metrics.contradicted_claims, judged=False,
+    )
     return brief
 
 
@@ -727,6 +718,25 @@ def _make_angles(title: str, claims: list[VerifiedClaim], limitations: list[str]
         angles.append("Why bigger models still struggle with multi-step reasoning")
     angles.append("How to test AI tools critically instead of trusting demos")
     return angles[:3]
+
+
+def _apply_editorial(brief: ResearchBrief, final: dict[str, Any]) -> ResearchBrief:
+    """Use the model's wording for title, hook and angles. Wording with a number the evidence lacks is dropped."""
+    known = set(re.findall(r"\d+", " ".join([brief.topic, brief.summary, *(c.evidence for c in brief.verified_claims)])))
+
+    def usable(value: Any) -> bool:
+        texts = value if isinstance(value, list) else [value]
+        return bool(texts) and all(
+            isinstance(t, str) and t.strip() and set(re.findall(r"\d+", t)) <= known for t in texts
+        )
+
+    for name in ("title", "suggested_hook", "audience_relevance", "content_angles"):
+        if usable(final.get(name)):
+            try:
+                brief = ResearchBrief.model_validate({**brief.model_dump(), name: final[name]})
+            except ValidationError:
+                continue  # Too long or too short: keep the generated wording.
+    return brief
 
 
 class ResearchAgent:
@@ -777,17 +787,38 @@ class ResearchAgent:
         )
         self.registry.register(
             "assess_relevance",
-            "Score audience relevance (0-1) of a fetched paper or scholarly reference for a general audience.",
+            "Estimate audience appeal (0-1) of a fetched paper. It says nothing about whether the paper answers the topic.",
             AssessRelevanceArgs,
             assess_relevance,
             timeout_seconds=10.0,
+        )
+        self.discovery = DiscoveryToolkit(self.settings)
+        self.registry.register(
+            "discover",
+            "Search several independent sources at once, merge duplicates, and report which research questions are still "
+            f"open. Sources: {self.discovery.registry.describe()}.",
+            DiscoverArgs,
+            self.discovery.discover,
+            # Above DiscoveryExecutor.total_timeout plus one model call that may wait out a rate limit.
+            timeout_seconds=120.0,
+        )
+        self.registry.register(
+            "extract_evidence",
+            "Extract verbatim findings and limitations from up to 5 discovered papers in one call.",
+            ExtractEvidenceArgs,
+            self.discovery.extract_evidence,
+            timeout_seconds=90.0,
         )
         self.policy = ResearchOfflinePolicy(max_iterations=8)
         self.engine = ReActEngine(
             self.registry,
             self.settings,
             policy=self.policy,
+            final_check=self.discovery.final_check,
+            max_wall_seconds=240.0,  # Screening papers and judging claims adds model calls to each step.
         )
+        # Comparing findings needs every claim of a 5-paper extraction in view, and none of them cut short.
+        self.engine.observations.max_observation_chars = 9000
 
     async def run(
         self,
@@ -805,10 +836,27 @@ class ResearchAgent:
             on_event=on_event,
             cancel_check=cancel_check,
         )
-        try:
-            brief = ResearchBrief.model_validate(state.artifacts.get("final") or {})
-        except Exception:
-            if is_arxiv_task(state.task):
+        final = state.artifacts.get("final") or {}
+        discovery = None
+        # Every run led by a model is judged the same way, whichever tools it used.
+        if "discovery" in state.artifacts or ("grounded_brief" not in state.artifacts and self.engine.llm.available):
+            try:
+                brief, report = await self.discovery.build_brief(state, final)
+            except ValueError as exc:
+                errors = [s.observation[:300] for s in state.steps if s.status == "error"]
+                raise RuntimeError(
+                    f"Research found no usable evidence for {state.task!r}: {exc}."
+                    + (f" Last tool error: {errors[-1]}" if errors else "")
+                ) from exc
+            discovery = report.model_dump(mode="json")
+            brief = _apply_editorial(brief, final)
+        elif "grounded_brief" in state.artifacts:
+            brief = state.artifacts["grounded_brief"]
+        else:
+            # Never take sources or claims from a model-written final: only what the tools fetched is evidence.
+            papers, references = state.artifacts.get("papers"), state.artifacts.get("references")
+            wants_arxiv = is_arxiv_task(state.task)
+            if (papers and wants_arxiv) or (not references and (papers or wants_arxiv)):
                 try:
                     brief = build_brief_from_state(state)
                 except ValueError as exc:
@@ -825,6 +873,7 @@ class ResearchAgent:
                         f"Research found no verifiable reference for {state.task!r}.{hint}"
                         + (f" Last tool error: {errors[-1]}" if errors else "")
                     ) from exc
+            brief = _apply_editorial(brief, final)
 
         trace = [
             {
@@ -844,4 +893,5 @@ class ResearchAgent:
             iterations=state.iterations,
             trace=trace,
             evidence_metrics=brief.evidence_metrics,
+            discovery=discovery,
         )

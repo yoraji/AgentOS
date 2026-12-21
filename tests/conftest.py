@@ -4,6 +4,7 @@ import os
 # env vars take precedence over .env in pydantic-settings, and "" resolves to "no key".
 # Tests that need Claude pass anthropic_api_key=... explicitly (and mock the SDK client).
 os.environ["ANTHROPIC_API_KEY"] = ""
+os.environ["GEMINI_API_KEY"] = ""
 # Pin the default so a local .env (e.g. LLM_PROVIDER=offline) cannot leak into provider tests.
 os.environ["LLM_PROVIDER"] = "auto"
 # The suite runs without Claude on purpose, so let agents use their offline paths here only.

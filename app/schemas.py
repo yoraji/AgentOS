@@ -195,6 +195,8 @@ class EvidenceNodeType(str, Enum):
     CLAIM = "claim"
     LIMITATION = "limitation"
     STATEMENT = "statement"
+    # Code repositories and discussions: kept for provenance, never used to support a statement.
+    CONTEXT = "context"
 
 
 class EvidenceRelation(str, Enum):
@@ -203,6 +205,7 @@ class EvidenceRelation(str, Enum):
     LIMITS = "limits"
     SUPPORTS = "supports"
     REFUTES = "refutes"
+    CONTRADICTS = "contradicts"
 
 
 class EvidenceNode(BaseModel):
@@ -227,13 +230,16 @@ class EvidenceMetrics(BaseModel):
     claims_extracted: int = 0
     limitations_extracted: int = 0
     corroborated_claims: int = 0
+    contradicted_claims: int = 0
+    independent_sources: int = 0
     cross_source_edges: int = 0
     statements_checked: int = 0
     supported_statements: int = 0
     unsupported_statements: int = 0
     unsupported_rate: float = 0.0
-    verification_accuracy: float = 1.0
-    evidence_coverage: float = 1.0
+    # 0.0 until statements_checked > 0: nothing verified is not the same as everything verified.
+    verification_accuracy: float = 0.0
+    evidence_coverage: float = 0.0
     mean_support_score: float = 0.0
 
 
@@ -263,7 +269,9 @@ class ResearchBrief(BaseModel):
     audience_relevance: str = Field(min_length=5, max_length=400)
     content_angles: list[str] = Field(min_length=1, max_length=5)
     suggested_hook: str = Field(min_length=5, max_length=120)
+    # How well the evidence answers the topic (see evidence_confidence); never the model's own opinion.
     confidence: float = Field(ge=0.0, le=1.0)
+    confidence_reasons: list[str] = Field(default_factory=list)
     evidence_graph: EvidenceGraphData | None = None
     evidence_metrics: EvidenceMetrics | None = None
 
@@ -279,6 +287,8 @@ class ResearchResponse(BaseModel):
     iterations: int
     trace: list[dict] = Field(default_factory=list)
     evidence_metrics: EvidenceMetrics | None = None
+    # Search log and completion criteria (a DiscoveryReport); None when only single-source tools ran.
+    discovery: dict[str, Any] | None = None
 
 
 class ClaimCheck(BaseModel):

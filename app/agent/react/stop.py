@@ -16,6 +16,7 @@ class StopController:
             return f"wall_clock_limit_reached ({self.max_wall_seconds}s)"
         if len(state.steps) >= 3:
             last_three = state.steps[-3:]
-            if all(s.action == last_three[0].action and s.arguments == last_three[0].arguments for s in last_three):
+            # Steps without an action are rejected answers or parse errors; the engine limits those itself.
+            if last_three[0].action and all(s.action == last_three[0].action and s.arguments == last_three[0].arguments for s in last_three):
                 return f"repeated_action_loop_detected ({last_three[0].action})"
         return None

@@ -182,7 +182,7 @@ class ControlCenterAPITests(unittest.TestCase):
         self.assertEqual(ids["revision_controller"]["implementation_status"], "partial")
 
         detail = self.client.get("/api/v1/agents/research_agent", headers=AUTH).json()
-        self.assertEqual(detail["tool_count"], 7)
+        self.assertEqual(detail["tool_count"], 9)
         missing = self.client.get("/api/v1/agents/nope", headers=AUTH)
         self.assertEqual(missing.status_code, 404)
 

@@ -102,6 +102,8 @@ class ContentOrchestrator:
             "[" + ",\n".join(json.dumps(step, indent=2) for step in research.trace) + "\n]\n",
             encoding="utf-8",
         )
+        if research.discovery:
+            (work_dir / "discovery_report.json").write_text(json.dumps(research.discovery, indent=2), encoding="utf-8")
         self._emit(
             on_event,
             "run.stage_completed",

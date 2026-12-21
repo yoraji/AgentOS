@@ -26,7 +26,7 @@ class AgentRegistry:
                 "name": "ResearchAgent",
                 "purpose": "Discovers scholarly sources, verifies metadata, and extracts verbatim claims into an EvidenceGraph.",
                 "responsibilities": [
-                    "Topic research and source discovery (arXiv for AI preprints; OpenAlex for peer-reviewed psychology/science)",
+                    "Topic research and source discovery (arXiv, OpenAlex, Crossref, Semantic Scholar; GitHub and Hacker News as context only)",
                     "Canonical metadata and abstract verification",
                     "Verbatim claim and limitation extraction",
                     "Audience relevance scoring and EvidenceGraph construction",
@@ -34,7 +34,7 @@ class AgentRegistry:
                 "implementation_status": ImplementationStatus.OPERATIONAL,
                 "model_provider": llm_provider,
                 "model_identifier": llm_model,
-                "dependencies": ["ReActEngine", "arXiv Atom API", "OpenAlex API", "EvidenceGraph", "LLMClient (optional)"],
+                "dependencies": ["ReActEngine", "arXiv Atom API", "OpenAlex API", "Crossref API", "Semantic Scholar API", "GitHub search API", "Hacker News (Algolia) API", "EvidenceGraph", "LLMClient (optional)"],
                 "tools": ResearchAgent(self.settings).registry.describe(),
                 "configuration": {
                     "decision_mode": "llm_json" if has_llm else "research_offline_policy",
