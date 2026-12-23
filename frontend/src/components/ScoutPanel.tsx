@@ -101,6 +101,11 @@ export function ScoutPanel({ onPick, disabled = false }: { onPick: (pick: ScoutP
                       .filter(Boolean)
                       .join(' · ')}
                   </span>
+                  {pick.evidence_examples.length > 0 && (
+                    <span className="pick-meta muted">
+                      Research on “{pick.research_query}”, e.g. {pick.evidence_examples[0]}
+                    </span>
+                  )}
                 </button>
                 {pick.source_urls.length > 0 && (
                   <span className="pick-meta muted" style={{ paddingLeft: 10 }}>

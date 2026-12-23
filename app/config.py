@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     discovery_live_signals: bool = True
     # False: topics already produced in output/ are left out of the shortlist.
     discovery_allow_repeats: bool = False
+    # Optional contact (a URL or email you choose) added to the Wikipedia User-Agent, as Wikimedia's policy asks.
+    # Clients without one may be rate-limited sooner. Never filled in automatically.
+    wikimedia_contact: str = ""
     # After a provider fails in a way that waiting fixes, it goes to the end of the order for this long.
     llm_provider_cooldown_seconds: float = 120.0
     llm_timeout_seconds: float = 120.0

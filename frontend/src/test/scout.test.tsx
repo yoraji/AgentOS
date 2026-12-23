@@ -25,7 +25,9 @@ const RESULT: ScoutResult = {
         captured_at: '2026-12-23T00:00:00+00:00',
         url: 'https://en.wikipedia.org/wiki/Signs_of_AI_writing',
       },
+      research_query: 'AI text detection',
       evidence_depth: 1200,
+      evidence_examples: ['Do teachers spot AI? (2024, cited 327)'],
     },
     {
       proposal_id: 'P2',
@@ -37,7 +39,9 @@ const RESULT: ScoutResult = {
       source_kind: 'scholarly_openalex',
       source_urls: ['https://doi.org/10.1109/example'],
       trend_signal: null,
+      research_query: 'AI hardware emissions',
       evidence_depth: null,
+      evidence_examples: [],
     },
   ],
   status: 'awaiting_human_choice',
@@ -81,6 +85,9 @@ describe('ContentScout in the New Run dialog', () => {
 
     expect(within(list).getByText('Wikipedia reading +317% this week · 1,200 cited works')).toBeInTheDocument();
     expect(within(list).getByText('evidence: unknown')).toBeInTheDocument();
+    expect(
+      within(list).getByText('Research on “AI text detection”, e.g. Do teachers spot AI? (2024, cited 327)'),
+    ).toBeInTheDocument();
     expect(within(list).getAllByRole('link', { name: 'source' })[0]).toHaveAttribute(
       'href',
       'https://en.wikipedia.org/wiki/Signs_of_AI_writing',

@@ -15,9 +15,18 @@ from app.agent.audience_intelligence import (
     PILLAR_TARGETS,
     AudienceIntelligence,
 )
-from app.agent.reference_sources import EVERGREEN_TOPICS, query_openalex
-from app.agent.research_agent import _query_arxiv
-from app.agent.topic_signals import PastTopics, depth_bonus, evidence_depth, wikipedia_curiosity
+from app.agent.reference_sources import EVERGREEN_TOPICS
+from app.agent.topic_signals import (
+    EvidenceProbe,
+    PastTopics,
+    SignalCache,
+    abstract_snippet,
+    depth_bonus,
+    evidence_probe,
+    search_recent_preprints,
+    search_recent_works,
+    wikipedia_curiosity,
+)
 from app.config import Settings, get_settings
 from app.schemas import AudienceAssessment, ContentPillar, TopicCandidate, TrendSignal
 
@@ -48,6 +57,8 @@ class TopicDiscovery:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self.audience = AudienceIntelligence(self.settings)
+        self.signal_cache = SignalCache(self.settings.output_dir / ".discovery_cache" / "signals",
+                                        self.settings.discovery_cache_hours)
 
     async def discover(
         self,
@@ -91,6 +102,7 @@ class TopicDiscovery:
                     evidence_hint=f"Trend signal from {sig.source} ({sig.metric}={sig.value}); requires factual research.",
                     requires_research=True,
                     trend_signal=sig,
+                    research_query=sig.keyword,
                 )
             )
 
@@ -126,10 +138,10 @@ class TopicDiscovery:
                              f"{', '.join(p.value for p in ContentPillar)} or 'all'.") from None
 
     async def _wikipedia_signals(self) -> list[TrendSignal]:
-        return await wikipedia_curiosity()
+        return await wikipedia_curiosity(cache=self.signal_cache, contact=self.settings.wikimedia_contact)
 
-    async def _evidence_depth(self, topic: str) -> int | None:
-        return await evidence_depth(topic)
+    async def _evidence_probe(self, research_query: str) -> EvidenceProbe | None:
+        return await evidence_probe(research_query, cache=self.signal_cache)
 
     def _drop_repeats(self, candidates: list[TopicCandidate]) -> list[TopicCandidate]:
         past = PastTopics(self.settings.output_dir)
@@ -151,14 +163,20 @@ class TopicDiscovery:
     ) -> list[TopicCandidate]:
         """Probe the top of the shortlist; drop topics with no citable evidence, reward deep evidence.
 
-        A failed probe leaves the depth unknown (None) and keeps the topic: an outage is not missing evidence.
+        The probe searches each candidate's research_query (scholarly keywords), never its display wording. A
+        candidate that is itself a paper has no research_query: it is a source already and is not dropped. A failed
+        probe leaves the depth unknown (None) and keeps the topic: an outage is not missing evidence.
         """
         probed = ranked[: min(len(ranked), max(limit * 2, limit + 2), EVIDENCE_PROBES)]
         gate = asyncio.Semaphore(3)
 
         async def probe(cand: TopicCandidate) -> None:
+            if not cand.research_query:
+                return
             async with gate:
-                cand.evidence_depth = await self._evidence_depth(cand.topic)
+                result = await self._evidence_probe(cand.research_query)
+            if result is not None:
+                cand.evidence_depth, cand.evidence_examples = result.count, result.examples
 
         await asyncio.gather(*(probe(c) for c in probed))
         for cand in probed:
@@ -185,31 +203,33 @@ class TopicDiscovery:
                         else f"Live scholarly search: {entry.get('arxiv_query') or entry.get('query')}"
                     ),
                     requires_research=True,
+                    research_query=entry.get("query") or entry.get("arxiv_query") or None,
                 )
             )
         return out
 
     async def _live_openalex(self, pillar: ContentPillar | None) -> list[TopicCandidate]:
+        # One subject per query: title-and-abstract matching needs every word, so mixed queries find nothing.
         queries: list[tuple[str, ContentPillar]] = [
-            ("habit formation self control motivation", ContentPillar.PSYCHOLOGY_DISCIPLINE),
-            ("attention memory learning cognitive psychology", ContentPillar.PSYCHOLOGY_DISCIPLINE),
-            ("neuroplasticity sleep brain discovery", ContentPillar.SCIENCE_DISCOVERIES),
-            ("quantum entanglement deep sea exoplanet", ContentPillar.SCIENCE_DISCOVERIES),
-            ("large language model hallucination reasoning", ContentPillar.AI_TECHNOLOGY_FUTURE),
-            ("artificial intelligence energy consumption hardware", ContentPillar.AI_TECHNOLOGY_FUTURE),
-            ("robot learning humanoid autonomous", ContentPillar.AI_TECHNOLOGY_FUTURE),
+            ("habit formation", ContentPillar.PSYCHOLOGY_DISCIPLINE),
+            ("working memory learning", ContentPillar.PSYCHOLOGY_DISCIPLINE),
+            ("adult neuroplasticity", ContentPillar.SCIENCE_DISCOVERIES),
+            ("exoplanet atmosphere", ContentPillar.SCIENCE_DISCOVERIES),
+            ("large language model hallucination", ContentPillar.AI_TECHNOLOGY_FUTURE),
+            ("artificial intelligence energy consumption", ContentPillar.AI_TECHNOLOGY_FUTURE),
+            ("humanoid robot learning", ContentPillar.AI_TECHNOLOGY_FUTURE),
+            ("AI generated text detection", ContentPillar.AI_TECHNOLOGY_FUTURE),
         ]
         if pillar:
             queries = [(q, p) for q, p in queries if p == pillar]
         out: list[TopicCandidate] = []
         for query, target_pillar in queries:
             try:
-                works = await query_openalex(query, None, 2)
-            except Exception:
+                works = await search_recent_works(query, 2, cache=self.signal_cache)
+            except Exception as exc:  # noqa: BLE001 - one failed query never stops discovery
+                logger.info("OpenAlex discovery query %r failed: %s", query, type(exc).__name__)
                 continue
             for w in works:
-                if w.get("is_retracted"):
-                    continue
                 title = w["title"].rstrip(".")
                 if not title or len(title) > 220:
                     continue
@@ -219,19 +239,23 @@ class TopicDiscovery:
                         pillar=target_pillar,
                         source_kind="scholarly_openalex",
                         source_urls=[w["url"]],
-                        evidence_hint=f"{w.get('venue', 'Peer-reviewed work')} ({w.get('published', '')[:4]}), cited {w.get('cited_by_count', 0)} times.",
+                        evidence_hint=(f"{w.get('venue') or 'Peer-reviewed work'} ({w.get('published', '')[:4]}), "
+                                       f"cited {w.get('cited_by_count', 0)} times. Finding: "
+                                       f"{abstract_snippet(w.get('abstract', ''))}")[:600],
                         requires_research=True,
                     )
                 )
-            await asyncio.sleep(0.4)
         return out
 
     async def _live_arxiv(self, pillar: ContentPillar | None) -> list[TopicCandidate]:
         if pillar and pillar != ContentPillar.AI_TECHNOLOGY_FUTURE:
             return []
         try:
-            papers = await _query_arxiv("cat:cs.AI AND (all:agent OR all:reasoning OR all:memory)", None, 4)
-        except Exception:
+            # The newest cs.AI preprints by date were mostly far from reel material (compiler bug detection, defeasible
+            # responsibility logic); a keyword search on AI agents stays relevant, paced and cached.
+            papers = await search_recent_preprints("AI agents reasoning", 4, cache=self.signal_cache)
+        except Exception as exc:  # noqa: BLE001 - one failed source never stops discovery
+            logger.info("arXiv discovery failed: %s", type(exc).__name__)
             return []
         return [
             TopicCandidate(
@@ -239,7 +263,8 @@ class TopicDiscovery:
                 pillar=ContentPillar.AI_TECHNOLOGY_FUTURE,
                 source_kind="arxiv",
                 source_urls=[p["url"]],
-                evidence_hint=f"Recent arXiv preprint ({p['published']}); claims must be checked against the abstract.",
+                evidence_hint=(f"Recent arXiv preprint ({p['published']}), not peer reviewed. Finding: "
+                               f"{abstract_snippet(p.get('abstract', ''))}")[:600],
                 requires_research=True,
             )
             for p in papers

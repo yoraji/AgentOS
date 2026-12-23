@@ -11,16 +11,18 @@ Find the best next AI/technology reels and propose reel-ready angles (topic + 5-
 
 A ReAct loop (`ReActEngine`, at most 12 tool calls, 300 s). The model chooses what to look at and words the angles; the tools enforce the rules.
 
+What the agent sees: each candidate with only tool-reported facts (source, curiosity figure, the paper's first abstract sentence, research keywords with evidence count and two example works, a rough audience estimate). Observations may run to 8,000 characters, so a full shortlist is never cut (the engine default of 1,800 cut a live one to 7 of 12). Every turn also carries a WORKING MEMORY of all candidates so far and the accepted angles, because the history shows only the latest steps.
+
 | Tool | Does |
 |---|---|
 | `gather_candidates` | TopicDiscovery shortlist: AI/tech focus, Wikipedia curiosity signals, evidence depth, no repeats (see TopicDiscovery.md) |
 | `search_fresh_research` | OpenAlex or arXiv search on a subject the model picks; results join the candidates |
-| `check_evidence_depth` | Count of cited, non-retracted OpenAlex works for a topic |
+| `check_evidence_depth` | Count of cited, non-retracted works with every keyword in title or abstract, with the best matches |
 | `check_past_runs` | Whether `output/` already has a reel on the topic |
 | `check_performance` | Hook types and pillar weights from imported TikTok results |
 | `propose_angle` | Accepts an angle for a candidate, or refuses it with the reason |
 
-`propose_angle` refuses: an unknown candidate id, a hook outside `HOOK_MIN_WORDS`-`HOOK_MAX_WORDS` (`arc.py`), an angle already proposed or already produced, a reason quoting a number the tools did not report, and an angle with no cited research (a failed check is "unknown", not zero).
+`propose_angle` takes the angle (reel wording), the hook and a `research_query` (the technical keywords researchers use, e.g. "LLM sycophancy" for "why chatbots flatter you": everyday wording matches no titles or abstracts). It refuses: an unknown candidate id, a hook outside `HOOK_MIN_WORDS`-`HOOK_MAX_WORDS` (`arc.py`), an angle already proposed or already produced, a reason quoting a number the tools did not report, and a `research_query` with no cited work (a failed check is "unknown", not zero). Accepted picks keep the keywords and example works, and the Control Center shows them.
 
 The final answer only orders accepted proposal ids. Sources, trend figures and evidence depth on each `ScoutPick` come from the candidate the tools found; anything else the model writes in `final` is ignored. Finishing is refused while no angle is accepted, or while fewer than 3 are accepted and candidates remain untried.
 

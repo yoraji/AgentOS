@@ -13,7 +13,8 @@ import pytest
 from app.agent import content_scout
 from app.agent.content_scout import ContentScout, hook_words, known_numbers
 from app.agent.llm import LLMClient, LLMFailureError, ProviderError
-from app.agent.react.state import ReActDecision
+from app.agent.react.state import ReActDecision, ReActState
+from app.agent.topic_signals import EvidenceProbe
 from app.config import Settings
 from app.schemas import ContentPillar, TopicCandidate, TrendSignal
 
@@ -41,7 +42,8 @@ def scout(tmp_path: Path, **extra) -> ContentScout:
 
 
 def run(s: ContentScout, depth: int | None = 300):
-    with patch.object(content_scout, "evidence_depth", AsyncMock(return_value=depth)):
+    probe = None if depth is None else EvidenceProbe(depth, ["Do teachers spot AI? (2024, cited 327)"] if depth else [])
+    with patch.object(content_scout, "evidence_probe", AsyncMock(return_value=probe)):
         return asyncio.run(s.scout())
 
 
@@ -54,8 +56,8 @@ def decide(action: str | None = None, final: dict | None = None, **arguments) ->
     return ReActDecision(thought="scripted", action=action, arguments=arguments, final=final)
 
 
-def propose(cid: str, angle: str, hook: str, reason: str = "") -> ReActDecision:
-    return decide("propose_angle", candidate_id=cid, angle=angle, hook=hook, reason=reason)
+def propose(cid: str, angle: str, hook: str, reason: str = "", research_query: str = "AI text detection") -> ReActDecision:
+    return decide("propose_angle", candidate_id=cid, angle=angle, hook=hook, reason=reason, research_query=research_query)
 
 
 # --------------------------------------------------------------------------- without a model
@@ -166,3 +168,84 @@ def test_known_numbers_are_the_tool_figures_only():
 def test_hook_words_count_words_not_punctuation():
     assert hook_words("Your chatbot forgets more than you think…") == 7
     assert hook_words("AI isn't magic — it's math.") == 5
+
+
+# --------------------------------------------------------------------------- the agent's environment
+def test_the_agent_sees_the_whole_shortlist_with_findings_and_keywords(tmp_path):
+    s = scout(tmp_path)
+    assert s.engine.observations.max_observation_chars >= 8000  # 1,800 cut a live shortlist to 7 of 12.
+    big = [TopicCandidate(topic=f"Candidate number {i} about AI chips", pillar=AI, source_kind="scholarly_openalex",
+                          source_urls=[f"https://doi.org/10.1/{i}"], research_query="AI chip energy",
+                          evidence_hint=f"Nature (2025), cited {i} times. Finding: " + "x" * 200, evidence_depth=40 + i,
+                          evidence_examples=[f"Work {i} (2024, cited 9)"]) for i in range(12)]
+    s.discovery.discover = AsyncMock(return_value=big)
+    state = ReActState(task="t", agent_name="ContentScout")
+    result = asyncio.run(s.engine.executor.execute("gather_candidates", {"limit": 12}, state))
+    step = s.engine.observations.record(state, decide("gather_candidates", limit=12), result)
+    assert "T12 |" in step.observation and "truncated" not in step.observation
+    assert "research keywords: 'AI chip energy' -> evidence: 51 cited works" in step.observation
+    assert "e.g. Work 11 (2024, cited 9)" in step.observation and "Finding:" in step.observation
+
+
+def test_working_memory_keeps_every_candidate_and_accepted_angle_in_view(tmp_path):
+    s = scout(tmp_path)
+    state = ReActState(task="t", agent_name="ContentScout")
+    with patch.object(content_scout, "evidence_probe", AsyncMock(return_value=EvidenceProbe(12))):
+        asyncio.run(s.engine.executor.execute("gather_candidates", {"limit": 8}, state))
+        asyncio.run(s.engine.executor.execute("propose_angle", {
+            "candidate_id": "T1", "angle": "How to spot text written by AI", "hook": "This is how you spot AI writing",
+            "research_query": "AI text detection"}, state))
+    prompt = s.engine.context.user_prompt(state)
+    assert "WORKING MEMORY" in prompt and "T2: An Introduction to Life-Cycle" in prompt
+    assert "T1: Signs of AI writing (trend_signal, growth_pct_7d=317, evidence 1200) [has an accepted angle]" in prompt
+    assert "P1: How to spot text written by AI | hook: This is how you spot AI writing" in prompt
+
+
+def test_everyday_keywords_with_no_research_are_refused_with_a_hint(tmp_path):
+    s = scout(tmp_path)
+    state = ReActState(task="t", agent_name="ContentScout")
+    asyncio.run(s.engine.executor.execute("gather_candidates", {"limit": 8}, state))
+    with patch.object(content_scout, "evidence_probe", AsyncMock(return_value=EvidenceProbe(0))):
+        refused = asyncio.run(s.engine.executor.execute("propose_angle", {
+            "candidate_id": "T1", "angle": "Why AI chatbots flatter you", "hook": "Your chatbot agrees with you too much",
+            "research_query": "chatbots flatter"}, state))
+    assert not refused.ok and "technical term" in refused.error and "chatbots flatter" in refused.error
+    with patch.object(content_scout, "evidence_probe", AsyncMock(return_value=EvidenceProbe(85, ["Sycophancy in LLMs (2024, cited 60)"]))):
+        accepted = asyncio.run(s.engine.executor.execute("propose_angle", {
+            "candidate_id": "T1", "angle": "Why AI chatbots flatter you", "hook": "Your chatbot agrees with you too much",
+            "research_query": "LLM sycophancy"}, state))
+    assert accepted.ok
+    pick = state.artifacts["proposals"]["P1"]
+    assert pick.research_query == "LLM sycophancy" and pick.evidence_depth == 85
+    assert pick.evidence_examples == ["Sycophancy in LLMs (2024, cited 60)"]
+
+
+def test_arxiv_search_keeps_only_on_topic_recent_preprints_and_is_paced(tmp_path):
+    from app.agent import topic_signals
+
+    s = scout(tmp_path)
+    state = ReActState(task="t", agent_name="ContentScout")
+    calls: list[tuple] = []
+
+    async def fake_arxiv(search_query, id_list, max_results, sort_by="submittedDate"):
+        calls.append((search_query, max_results, sort_by))
+        return [
+            {"title": "Detecting Hallucinations on the Fly", "url": "https://arxiv.org/abs/2612.1",
+             "published": "2026-12-21", "abstract": "We detect LLM hallucinations with probes. More."},
+            {"title": "Dovetail: Sound Assume-Guarantee Proofs for Out-of-Order Cores", "url": "https://arxiv.org/abs/2612.2",
+             "published": "2026-12-22", "abstract": "Model checking does not scale to large cores."},
+            {"title": "Older hallucination detection study", "url": "https://arxiv.org/abs/2401.3",
+             "published": "2024-01-06", "abstract": "Large language model hallucination detection benchmark."},
+        ]
+
+    pace = AsyncMock()
+    with patch("app.agent.research_agent._query_arxiv", side_effect=fake_arxiv), patch.object(topic_signals, "pace", pace):
+        result = asyncio.run(s.engine.executor.execute(
+            "search_fresh_research", {"query": "LLM hallucination detection", "source": "arxiv"}, state))
+    query, _, sort_by = calls[0]
+    assert query.startswith("abs:llm AND abs:hallucination AND abs:detection AND submittedDate:[")
+    assert sort_by == "relevance" and pace.await_args.args == ("arxiv", 3.0)
+    summary = result.data["summary"]
+    assert "Dovetail" not in summary  # Off topic: dropped even though arXiv returned it.
+    assert summary.index("Detecting Hallucinations") < summary.index("Older hallucination")  # Newest first.
+    assert "Finding: We detect LLM hallucinations with probes." in summary

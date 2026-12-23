@@ -448,7 +448,11 @@ export interface ScoutPick {
   source_kind: string;
   source_urls: string[];
   trend_signal: ScoutTrendSignal | null;
+  /** Technical keywords the evidence was matched on (title and abstract). */
+  research_query: string;
   evidence_depth: number | null;
+  /** Best-matching cited works: "title (year, cited N)". */
+  evidence_examples: string[];
 }
 
 export interface ScoutResult {

@@ -368,8 +368,14 @@ class TopicCandidate(BaseModel):
     requires_research: bool = True
     trend_signal: TrendSignal | None = None
     assessment: AudienceAssessment | None = None
-    # Cited, non-retracted OpenAlex works with abstracts for the topic; None when not checked or the check failed.
+    # Keywords research would search for this topic (scholarly terms, not the reel wording); None for a candidate
+    # that is itself a paper.
+    research_query: str | None = Field(default=None, max_length=200)
+    # Cited, non-retracted OpenAlex works matching research_query in title or abstract; None when not checked or
+    # the check failed.
     evidence_depth: int | None = None
+    # The best-matching of those works: "title (year, cited N)".
+    evidence_examples: list[str] = Field(default_factory=list)
 
 
 class ScoutPick(BaseModel):
@@ -384,7 +390,9 @@ class ScoutPick(BaseModel):
     source_kind: str
     source_urls: list[str] = Field(default_factory=list)
     trend_signal: TrendSignal | None = None
+    research_query: str = Field(default="", max_length=200)
     evidence_depth: int | None = None
+    evidence_examples: list[str] = Field(default_factory=list)
 
 
 class ScoutResult(BaseModel):
