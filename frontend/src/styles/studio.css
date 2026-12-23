@@ -371,3 +371,7 @@ details summary { cursor: pointer; color: var(--text-secondary); }
 @media (prefers-reduced-motion: reduce) {
   .studio *, .studio *::before, .studio *::after { animation: none !important; transition: none !important; }
 }
+
+/* Secondary buttons: visible as buttons, not plain text */
+.studio .btn-ghost { border: 1px solid var(--border-strong); background: rgba(124, 108, 240, 0.06); border-radius: 999px; }
+.studio .btn-ghost:hover:not(:disabled) { border-color: var(--aurora-1); background: rgba(124, 108, 240, 0.16); color: var(--text-primary); }
