@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -11,15 +12,29 @@ from pydantic import BaseModel, Field
 from app.agent.discovery.analysis import assess, independent_groups, is_same_work, merge_works, possible_conflict
 from app.agent.discovery.judge import FIT_RELEVANCE, ClaimRelation, EvidenceJudge
 from app.agent.discovery.models import (
+    ClaimAssessment,
+    ClaimRecord,
     CompletionReport,
     DiscoveredItem,
     DiscoveryReport,
+    RelationRecord,
+    ResearchPlan,
     ResearchQuestion,
     SearchRecord,
     SearchSpec,
     SourceAssessment,
+    SourceKind,
+    SourceRecord,
 )
-from app.agent.discovery.planning import QueryPlanner, ResearchCompletionEvaluator, is_redundant, keywords
+from app.agent.discovery.planning import (
+    QueryPlanner,
+    ResearchCompletionEvaluator,
+    answer_type,
+    concept_key,
+    is_redundant,
+    keywords,
+    validate_plan,
+)
 from app.agent.discovery.sources import (
     DiscoveryExecutor,
     SearchCache,
@@ -31,7 +46,13 @@ from app.agent.discovery.sources import (
 )
 from app.agent.evidence_graph import EvidenceGraph, evidence_confidence
 from app.agent.react.state import ReActState
-from app.agent.reference_sources import _topic_words, build_reference_brief, extract_reference_claims
+from app.agent.reference_sources import (
+    _split_sentences,
+    _topic_words,
+    build_reference_brief,
+    extract_reference_claims,
+    is_statement,
+)
 from app.config import Settings
 from app.schemas import EvidenceNode, EvidenceNodeType, EvidenceRelation, ResearchBrief
 
@@ -45,8 +66,9 @@ MIN_ABSTRACT_CHARS = 80
 class DiscoverArgs(BaseModel):
     questions: list[ResearchQuestion] = Field(
         default_factory=list, max_length=5,
-        description="First call: 2-4 distinct research questions, at least one 'critical' (limits, contradicting results). "
-                    "Later calls: leave empty.",
+        description="First call: 2-5 distinct questions that together answer the user's question, each about a "
+                    "different aspect (no two about the same thing). Add a critical question when the topic needs "
+                    "one, and practical or human questions only when the topic is about them. Later calls: leave empty.",
     )
     searches: list[SearchSpec] = Field(
         min_length=1, max_length=4, description="Run together; pick only sources that fit the question"
@@ -78,6 +100,37 @@ class DiscoverySession:
     stance: dict[str, str] = field(default_factory=dict)  # Claim label -> "for", "against", "explains" or "none".
     relations: list[ClaimRelation] = field(default_factory=list)
     judged: bool = False
+    plan: ResearchPlan | None = None
+    # Question number -> labels already checked against that question alone, so no claim is asked about twice.
+    focused: dict[int, set[str]] = field(default_factory=dict)
+    # (label, question) -> (relevance, reason, judged by): how each claim was judged against each question, including
+    # tags that were later rejected. Kept apart from ``answers`` so the report can explain every decision.
+    judgements: dict[tuple[str, int], tuple[str, str, str]] = field(default_factory=dict)
+    # (source, normalised query) -> (strategy, reason), for searches the planner suggested.
+    suggested: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    # Results that never entered the pool, with the reason, so wrongly discarded results can be found afterwards.
+    rejected: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def subject(self) -> set[str]:
+        return set(keywords(self.task, 3))
+
+    def exhausted_concepts(self) -> set[str]:
+        """Concepts that ran without anything new on two sources, or twice on one: rewording them again is pointless."""
+        runs: dict[str, list[SearchRecord]] = {}
+        for r in self.records:
+            if r.ran:
+                runs.setdefault(r.concept or concept_key(r.query, self.subject), []).append(r)
+        return {c for c, rs in runs.items() if len(rs) >= 2 and not any(r.new_items for r in rs)}
+
+    def sufficiency(self, label: str, question: int) -> str | None:
+        found = self.judgements.get((label, question))
+        return found[0] if found else None
+
+    def set_questions(self, questions: list[ResearchQuestion]) -> None:
+        """Questions pass the plan validator first: it decides which are required and adds missing ones."""
+        self.plan = validate_plan(self.task, questions)
+        self.questions = self.plan.questions
 
     @property
     def attempted(self) -> list[SearchSpec]:
@@ -165,10 +218,16 @@ class DiscoverySession:
     def opposing_results(self) -> list[ClaimRelation]:
         """Sources that answer the topic in opposite ways, one pair of claims for each pair of sources.
 
-        Derived from the judgement of each claim, because a model often fails to list conflicting pairs itself."""
+        Derived from the judgement of each claim, because a model often fails to list conflicting pairs itself. Only
+        for yes/no questions: "for" and "against" mean nothing for "What is an LLM?" (a live run was marked contested
+        because a RetNet result and a hallucination survey were read as opposite answers to a definition)."""
         found: dict[tuple[str, str], ClaimRelation] = {}
-        for a in (x for x, s in self.stance.items() if s == "for"):
-            for b in (x for x, s in self.stance.items() if s == "against"):
+        if answer_type(self.task) not in ("empirical", "open"):
+            return []
+        # Only claims that still answer the topic itself: a proxy study's result cannot contest it.
+        off_topic = {x for (x, q), (rel, _, _) in self.judgements.items() if q == 0 and rel != "answers"}
+        for a in (x for x, s in self.stance.items() if s == "for" and x not in off_topic):
+            for b in (x for x, s in self.stance.items() if s == "against" and x not in off_topic):
                 pair = a.rpartition("#")[0], b.rpartition("#")[0]
                 if pair[0] != pair[1]:
                     found.setdefault(pair, ClaimRelation(
@@ -226,6 +285,32 @@ class DiscoverySession:
         }
 
 
+# A survey or review of a field summarises other work; "a survey of clinicians" is a study, not an overview.
+_OVERVIEW = re.compile(r"\b(?:survey|review|overview|tutorial|primer|introduction to)\b", re.I)
+_POLL = re.compile(r"\bsurvey (?:of|among) (?:\d+\s+)?(?:clinicians|participants|respondents|students|patients|users|adults)", re.I)
+
+
+def extract_reference_work_claims(text: str, url: str) -> dict[str, Any]:
+    """The opening statements of an encyclopedia or textbook page: there a page says what its subject is.
+
+    They are background, not results: a reference work can state what a term means, never report a finding.
+    """
+    sentences = [x for x in _split_sentences(text) if is_statement(x)][:3]
+    if not sentences:
+        raise ValueError("No statement sentence found in the page's opening text")
+    return {"claims": [{"claim": x, "source_url": url, "evidence": x, "kind": "background"} for x in sentences],
+            "limitations": []}
+
+
+def claim_strength(kind: str, item: DiscoveredItem, method: str) -> Literal["direct", "indirect", "contextual"]:
+    """How directly a claim supports what it is used for, by rule: never by model confidence."""
+    if kind == "background":
+        return "contextual"
+    if item.kind == SourceKind.REFERENCE_WORK or "review" in method or "meta-analysis" in method:
+        return "indirect"
+    return "direct"
+
+
 def is_retracted(item: DiscoveredItem) -> bool:
     return bool(re.match(r"\W*(?:retracted|withdrawn)\b", item.title, re.I))
 
@@ -240,6 +325,26 @@ class DiscoveryToolkit:
         self.planner = QueryPlanner(self.registry)
         self.evaluator = ResearchCompletionEvaluator(self.planner)
         self.judge = EvidenceJudge(settings)
+        # Set by ResearchAgent when the model provider failed in this run: no further model call is made.
+        self.model_failed = False
+        # Set by ResearchAgent.run for one run: receives observable research events (never model reasoning).
+        self.on_event: Callable[[str, dict[str, Any]], None] | None = None
+
+    def _emit(self, event_type: str, data: dict[str, Any]) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(event_type, {"agent_name": "ResearchAgent", **data})
+        except Exception:  # noqa: BLE001 - a broken listener must not stop research; it is logged, not hidden
+            logger.exception("Research event listener failed for %s", event_type)
+
+    def _emit_status(self, report: CompletionReport) -> None:
+        self._emit("research.status", {
+            "status": report.status, "criteria": report.criteria, "gaps": report.gaps,
+            "question_coverage": report.question_coverage, "independent_sources": report.independent_sources,
+            "answered_by": report.answered_by, "agreements": report.agreements, "conflicts": report.conflicts,
+            "next_actions": report.next_actions, "judged_by": report.judged_by,
+        })
 
     @staticmethod
     def session(state: ReActState) -> DiscoverySession:
@@ -253,27 +358,129 @@ class DiscoveryToolkit:
     async def review(self, session: DiscoverySession) -> None:
         """Bring the evidence review up to date with the extracted claims."""
         if not session.questions:
-            session.questions = self.planner.default_questions(session.task)
+            session.set_questions(self.planner.default_questions(session.task))
         claims = session.labelled_claims()
+        if self.model_failed:
+            # No model call after a provider failure. Judged claims keep their verdicts; claims read afterwards answer
+            # nothing, because counting them unjudged would overstate what the evidence shows.
+            return
         if session.judged and set(claims) <= set(session.answers):
+            await self._focus(session)
             return
         titles = {i.reference_id: i.title for i in session.pool.values()}
         verdict = await self.judge.review(session.task, session.questions, claims, titles)
         if verdict is None:
             session.review_by_wording()
+            for label, found in session.answers.items():
+                for q in found:
+                    session.judgements[(label, q)] = ("answers", "shares the subject's words (no model judged it)", "wording")
             return
         valid = range(len(session.questions) + 1)
         # A claim keeps its first verdict: progress must not flicker because the model judged the same text again.
         # A claim the model skipped answers nothing, so silence never counts as evidence.
         given = {v.claim: {n for n in v.answers if n in valid} for v in verdict.claims}
         earlier = session.answers if session.judged else {}
-        session.answers = {**{label: given.get(label, set()) for label in claims}, **earlier}
+        fresh = [label for label in claims if label not in earlier]
+        session.answers = {**{label: set(given.get(label, set())) for label in claims}, **earlier}
+        for label in fresh:
+            for q in session.answers[label]:
+                session.judgements.setdefault((label, q), ("answers", "tagged by the review of all claims", "review"))
         session.stance = {**{v.claim: v.topic for v in verdict.claims}, **(session.stance if session.judged else {})}
+        # Confirm first: a claim that does not really answer the topic must not create a for/against conflict.
+        await self._confirm(session, fresh)
         pairs = {frozenset((r.a, r.b)): r for r in (session.relations if session.judged else [])}
         for relation in [*session.opposing_results(), *verdict.relations]:
             pairs.setdefault(frozenset((relation.a, relation.b)), relation)
         session.relations = list(pairs.values())
         session.judged = True
+        await self._focus(session)
+
+    async def _confirm(self, session: DiscoverySession, labels: list[str]) -> None:
+        """A claim the broad review tagged with several questions is checked against each of them on its own.
+
+        Live run: one book blurb ("computer programs that learn from data") was accepted as answering the topic and
+        three questions, one of them about human-machine interaction. A tag that the per-question check does not
+        confirm is removed, and the rejection is kept with its reason. The topic itself (0) is not re-checked here.
+        """
+        claims = session.labelled_claims()
+        if answer_type(session.task) in ("empirical", "open"):
+            await self._confirm_topic(session, [x for x in labels if 0 in session.answers.get(x, ())], claims)
+        multi = {label: session.answers.get(label, set()) - {0} for label in labels}
+        multi = {label: qs for label, qs in multi.items() if len(qs) >= 2}
+        for number in sorted({q for qs in multi.values() for q in qs}):
+            if number > len(session.questions):
+                continue
+            candidates = [label for label, qs in multi.items() if number in qs]
+            result = await self.judge.answering(
+                session.task, session.questions[number - 1].text, {x: claims[x]["claim"] for x in candidates})
+            if result is None:
+                return
+            session.focused.setdefault(number, set()).update(candidates)
+            for label in candidates:
+                reason = result.reasons.get(label, "")
+                if label in result.answers:
+                    session.judgements[(label, number)] = ("answers", reason or "confirmed against this question alone", "confirmation")
+                elif label in result.partial:
+                    session.judgements[(label, number)] = ("partial", reason or "answers part of this question", "confirmation")
+                else:
+                    session.answers[label].discard(number)
+                    session.judgements[(label, number)] = (
+                        "rejected", "tagged by the review of all claims, but not confirmed when checked against this "
+                                    "question alone", "confirmation")
+
+    async def _confirm_topic(self, session: DiscoverySession, labels: list[str], claims: dict[str, dict[str, Any]]) -> None:
+        """For a yes/no question, a claim answers the topic only if it is about exactly what was asked.
+
+        Live benchmark: "Does listening to whale song improve sourdough rising?" was marked contested, because studies of
+        sound on beer fermentation and biogas digesters were accepted as answering it and their opposite results were
+        set against each other. Evidence about another organism, product or setting is at most partial: it is kept for
+        the sub-questions it answers, but it neither answers the topic nor makes it contested.
+        """
+        if not labels:
+            return
+        question = (f"{session.task} Count only evidence about exactly this subject and setting; a study of a "
+                    "different organism, product, process or setting is at most partial.")
+        result = await self.judge.answering(session.task, question, {x: claims[x]["claim"] for x in labels})
+        if result is None:
+            return
+        for label in labels:
+            reason = result.reasons.get(label, "")
+            if label in result.answers:
+                session.judgements[(label, 0)] = ("answers", reason or "about exactly what the topic asks", "confirmation")
+                continue
+            session.answers[label].discard(0)
+            session.judgements[(label, 0)] = (
+                "partial" if label in result.partial else "rejected",
+                reason or "not about exactly the subject and setting the topic asks about", "confirmation")
+
+    async def _focus(self, session: DiscoverySession, limit: int = 20) -> None:
+        """Check each open required question on its own against the claims not yet checked for it.
+
+        One review that judges every claim against every question at once misses answers to narrow questions (seen in
+        live runs: calibration results never counted for a calibration question). The narrow check only adds answers
+        for questions that are still open, never removes one, and never touches the topic itself.
+        """
+        claims = session.labelled_claims()
+        for number, question in enumerate(session.questions, 1):
+            if not question.required or session.labels_answering(number):
+                continue
+            checked = session.focused.setdefault(number, set())
+            fits = {i.reference_id for i in session.pool.values() if number in i.questions}
+            candidates = sorted(
+                (label for label in claims if label not in checked),
+                key=lambda label: (label.rpartition("#")[0] not in fits, label),
+            )[:limit]
+            if not candidates:
+                continue
+            result = await self.judge.answering(session.task, question.text, {x: claims[x]["claim"] for x in candidates})
+            if result is None:
+                return
+            checked |= set(candidates)
+            for label in result.any:
+                session.answers.setdefault(label, set()).add(number)
+                relevance = "answers" if label in result.answers else "partial"
+                session.judgements[(label, number)] = (
+                    relevance, result.reasons.get(label, "") or "found by the check of this question alone", "focused_check")
 
     @staticmethod
     async def _check_retractions(session: DiscoverySession, found: list[DiscoveredItem]) -> None:
@@ -300,25 +507,55 @@ class DiscoveryToolkit:
         parsed = DiscoverArgs.model_validate(args)
         session = self.session(state)
         if not session.questions:
-            session.questions = parsed.questions or self.planner.default_questions(state.task)
+            session.set_questions(parsed.questions or self.planner.default_questions(state.task))
+            assert session.plan is not None
+            self._emit("research.questions_set", {
+                "questions": [
+                    {"number": n, "text": q.text, "perspective": q.perspective, "kind": q.kind, "required": q.required,
+                     "added_by": q.added_by}
+                    for n, q in enumerate(session.questions, 1)
+                ],
+                "stated_by": "agent" if parsed.questions else "default_planner",
+                "answer_type": session.plan.answer_type, "required_criteria": session.plan.required_criteria,
+                "plan_notes": session.plan.notes,
+            })
         session.round += 1
 
         runnable: list[SearchSpec] = []
+        exhausted = session.exhausted_concepts()
+        skipped: list[str] = []
         for spec in parsed.searches:
             spec = spec.model_copy(update={"question": min(spec.question, len(session.questions))})
-            if is_redundant(spec, session.attempted + runnable):
-                session.records.append(SearchRecord(round=session.round, status="redundant", **spec.model_dump()))
+            concept = concept_key(spec.query, session.subject)
+            why = ("it repeats an earlier search on this source" if is_redundant(spec, session.attempted + runnable, session.subject)
+                   else f"the concept '{concept}' already found nothing new on two searches" if concept in exhausted else None)
+            if why:
+                session.records.append(SearchRecord(round=session.round, status="redundant", concept=concept,
+                                                    reason=why, **spec.model_dump()))
+                skipped.append(f"- {spec.source} '{spec.query[:60]}': skipped, {why}")
             elif len(runnable) < session.searches_left:
                 runnable.append(spec)
         if not runnable:
-            summary = "No search was run: each one repeats an earlier search, or the search budget is used up.\n"
+            summary = ("No search was run: each one repeats an earlier search, its concept is exhausted, or the search "
+                       "budget is used up. Change the concept, the source type or the provider, not the wording.\n"
+                       + "\n".join(skipped))
             return {"summary": summary, "status_text": _describe(self.evaluator.evaluate(session))}
 
         fresh: list[str] = []
+        self._emit("discovery.searches_started", {
+            "round": session.round,
+            "searches": [s.model_dump() for s in runnable],
+            "skipped_as_redundant": [r.model_dump(include={"source", "query", "question"}) for r in session.records
+                                     if r.round == session.round and r.status == "redundant"],
+        })
         outcomes = await self.executor.run(runnable, session.round, parsed.max_results)
         found = [item for _, items in outcomes for item in items]
         screened, _ = await asyncio.gather(self._screen(session, found), self._check_retractions(session, found))
+        rejected: list[dict[str, Any]] = []
         for record, items in outcomes:
+            record.strategy, record.reason = session.suggested.get(
+                (record.source, " ".join(record.query.lower().split())), ("agent", "the agent's own query"))
+            record.concept = concept_key(record.query, session.subject)
             for item in items:
                 # With a model, a record serves the questions it was judged to fit, not the one that was searched for.
                 fit, questions = (None, [record.question]) if screened is None else screened.get(item.reference_id, (None, []))
@@ -328,24 +565,51 @@ class DiscoveryToolkit:
                 record.off_topic += verdict == "off_topic"
                 if verdict == "new":
                     fresh.append(item.reference_id)
+                elif verdict == "off_topic":
+                    if item.doi in session.retracted or is_retracted(item):
+                        why = "retracted"
+                    elif fit is not None:
+                        why = "judged off-topic by the model screen"
+                    else:
+                        why = f"too few words shared with the topic (below {MIN_RELEVANCE})"
+                    rejected.append({"reference_id": item.reference_id, "title": item.title[:200], "source": record.source,
+                                     "query": record.query, "reason": why})
             session.records.append(record)
+        session.rejected += rejected
 
         if not session.judged:
             await self.review(session)  # New search terms widen the wording estimate.
         records = [r for r in session.records if r.round == session.round]
         report = self.evaluator.evaluate(session)
+        self._emit("discovery.searches_completed", {
+            "round": session.round,
+            "results": [r.model_dump(exclude={"round"}) for r in records if r.status != "redundant"],
+            "screened_by": "wording" if screened is None else "model",
+            "new_sources": [
+                {"reference_id": i, "title": session.pool[i].title[:200], "kind": session.pool[i].kind.value,
+                 "relevance": session.assessments[i].relevance, "quality": session.assessments[i].quality}
+                for i in fresh
+            ][:20],
+            "rejected": rejected[:20],
+            "pool_size": len(session.pool),
+            "retraction_unchecked": len(session.retraction_unchecked),
+        })
+        self._emit_status(report)
         if not any(r.ran for r in records):
             failures = "; ".join(f"{r.source}: {r.status} ({r.error})" for r in records)
             raise RuntimeError(f"No source answered: {failures}\n{_describe(report)}")
-        lines = ["Searches:"]
+        lines = ["Searches:", *skipped]
         for r in records:
+            if r.status == "redundant":
+                continue
             outcome = f"{r.new_items} new, {r.duplicates} duplicate, {r.off_topic} off-topic" if r.ran else f"{r.status} {r.error or ''}"
-            lines.append(f"- {r.source} '{r.query[:50]}': {outcome}")
+            lines.append(f"- {r.source} '{r.query[:50]}' [{r.strategy}]: {outcome}")
         ranked = sorted((session.pool[i] for i in fresh), key=session.rank, reverse=True)
         lines.append("New, best first (relevance/quality):")
         lines += [self._line(session, item) for item in ranked[:8]]
         if not ranked:
-            lines.append("- none. The terms may be wrong: use the words an expert would use in a paper title.")
+            lines.append("- none. Do not reword the same idea: search a related concept, another source type (survey, "
+                         "textbook, encyclopedia) or another provider. 'Useful next' lists untried strategies.")
         return {
             "summary": "\n".join(lines), "status_text": _describe(report),
             "new_items": len(fresh), "completion": report.model_dump(),
@@ -379,7 +643,10 @@ class DiscoveryToolkit:
             try:
                 if len(item.abstract) < MIN_ABSTRACT_CHARS:
                     raise ValueError("no abstract available")
-                data = extract_reference_claims(item.abstract, item.url)
+                if item.kind == SourceKind.REFERENCE_WORK:
+                    data = extract_reference_work_claims(item.abstract, item.url)
+                else:
+                    data = extract_reference_claims(item.abstract, item.url)
             except ValueError as exc:
                 session.unusable.add(ref_id)
                 lines.append(f"- {ref_id}: nothing extracted ({exc}).")
@@ -390,6 +657,28 @@ class DiscoveryToolkit:
         if not read:
             raise ValueError("No evidence extracted. " + " ".join(lines))
         await self.review(session)
+        self._emit("evidence.claims_extracted", {
+            "papers": [
+                {
+                    "reference_id": ref_id, "title": session.pool[ref_id].title[:200],
+                    "claims": [
+                        {"label": f"{ref_id}#{n}", "claim": c["claim"][:400], "kind": c.get("kind", "finding"),
+                         "answers": sorted(session.answers.get(f"{ref_id}#{n}", ()))}
+                        for n, c in enumerate(session.claims[ref_id]["claims"], 1)
+                    ],
+                    "limitations": len(session.claims[ref_id]["limitations"]),
+                }
+                for ref_id in extracted
+            ],
+            "not_extracted": [line[2:] for line in lines if "nothing extracted" in line or "unknown ID" in line],
+        })
+        relations = session.cross_source_relations()
+        if relations:
+            self._emit("evidence.relations_updated", {
+                "relations": [r.model_dump() for r in relations],
+                "supports": sum(r.relation == "supports" for r in relations),
+                "contradicts": sum(r.relation == "contradicts" for r in relations),
+            })
         for ref_id in extracted:
             for n, c in enumerate(session.claims[ref_id]["claims"], 1):
                 found = sorted(session.answers.get(f"{ref_id}#{n}", ()))
@@ -397,6 +686,7 @@ class DiscoveryToolkit:
                 lines.append(f"- {ref_id}#{n} [{use}] {c['claim']}")
             lines += [f"  limitation: {x}" for x in session.claims[ref_id]["limitations"][:1]]
         report = self.evaluator.evaluate(session)
+        self._emit_status(report)
         return {
             "summary": "Verbatim claims:\n" + "\n".join(lines), "status_text": _describe(report),
             "completion": report.model_dump(),
@@ -409,6 +699,10 @@ class DiscoveryToolkit:
         await self.review(session)
         remaining = session.without(final.get("irrelevant_ids"))
         report = self.evaluator.evaluate(remaining)
+        self._emit("research.completion_check", {
+            "accepted": report.status != "continue", "status": report.status, "gaps": report.gaps,
+            "criteria": report.criteria,
+        })
         if report.status != "continue":
             return None
         dropped = sorted(set(session.claims) - set(remaining.claims))
@@ -424,7 +718,9 @@ class DiscoveryToolkit:
             # The run stopped before extraction (iteration or time limit): read the best records that were found.
             for item in session.unread_candidates():
                 try:
-                    session.claims[item.reference_id] = extract_reference_claims(item.abstract, item.url)
+                    extract = (extract_reference_work_claims if item.kind == SourceKind.REFERENCE_WORK
+                               else extract_reference_claims)
+                    session.claims[item.reference_id] = extract(item.abstract, item.url)
                 except ValueError:
                     continue
                 if len(session.claims) == 3:
@@ -504,6 +800,7 @@ class DiscoveryToolkit:
             kinds[item.kind.value] = kinds.get(item.kind.value, 0) + 1
         quoted = [c["evidence"] in session.pool[i].abstract for i, d in session.claims.items() for c in d["claims"]]
         relations = [e.relation for e in graph.data.edges]  # Claim-to-claim edges are stored in both directions.
+        sources, claims, relation_records = _evidence_records(session)
         return DiscoveryReport(
             questions=session.questions, completion=report, searches=session.records,
             source_latency_ms={k: round(sum(v) / len(v), 1) for k, v in latencies.items()}, items_by_kind=kinds,
@@ -511,7 +808,90 @@ class DiscoveryToolkit:
             provenance_rate=round(sum(quoted) / len(quoted), 2) if quoted else 1.0,
             contradictions=relations.count(EvidenceRelation.CONTRADICTS) // 2,
             corroborations=relations.count(EvidenceRelation.CORROBORATES) // 2,
+            sources=sources, claims=claims, relations=relation_records, plan=session.plan,
+            rejected_results=session.rejected[:60],
         )
+
+
+def _evidence_records(session: DiscoverySession) -> tuple[list[SourceRecord], list[ClaimRecord], list[RelationRecord]]:
+    """The run's whole evidence base, as judged, for inspection after the brief has been cut to its limits."""
+    counted = session.cross_source_relations()
+    counted_pairs = {frozenset((r.a, r.b)) for r in counted}
+    supporting: dict[str, list[str]] = {}
+    opposing: dict[str, list[str]] = {}
+    for r in counted:
+        target = supporting if r.relation == "supports" else opposing
+        target.setdefault(r.a, []).append(r.b)
+        target.setdefault(r.b, []).append(r.a)
+    groups = independent_groups(session.pool[i] for i in session.claims if i in session.pool)
+    labelled = session.labelled_claims()
+
+    sources = []
+    for item in session.pool.values():
+        rid = item.reference_id
+        if not item.is_academic:
+            read = "context_only"
+        elif rid in session.claims:
+            read = "extracted"
+        elif rid in session.unusable:
+            read = "unusable"
+        else:
+            read = "unread"
+        method = session.assessments[rid].methodology
+        if _OVERVIEW.search(item.title) and not _POLL.search(item.title):
+            method = "review"
+        sources.append(SourceRecord(
+            reference_id=rid, provider=item.provider, kind=item.kind, title=item.title, url=item.url,
+            authors=item.authors[:20], published=item.published, venue=item.venue, doi=item.doi,
+            source_ids=item.source_ids, has_abstract=len(item.abstract) >= MIN_ABSTRACT_CHARS, questions=item.questions,
+            assessment=session.assessments[rid], relevance_judged_by="model" if rid in session.fit else "wording",
+            read_status=read, independence_group=groups.get(rid),
+            limitations=list(session.claims.get(rid, {}).get("limitations", []))[:5],
+            access=("metadata_only" if len(item.abstract) < MIN_ABSTRACT_CHARS
+                    else "reference_lead" if item.kind == SourceKind.REFERENCE_WORK else "abstract_only"),
+            primary_or_secondary=(
+                "secondary" if item.kind == SourceKind.REFERENCE_WORK or "review" in method or "meta-analysis" in method
+                else "primary" if method != "not stated" else "unknown"
+            ),
+            extracted_claim_ids=[label for label in labelled if label.rpartition("#")[0] == rid],
+        ))
+
+    claims = []
+    for label, c in labelled.items():
+        rid = label.rpartition("#")[0]
+        passage = c.get("evidence") or c["claim"]
+        answers = sorted(session.answers.get(label, ()))
+        if label in opposing:
+            verification = "contested"
+        elif label in supporting:
+            verification = "independently_corroborated"
+        elif not answers:
+            verification = "unverified"
+        elif not session.judged:
+            verification = "not_evaluated"
+        else:
+            verification = "single_source_support"
+        assessments = [
+            ClaimAssessment(question=q, relevance=rel, reason=why, judged_by=by)  # type: ignore[arg-type]
+            for (lab, q), (rel, why, by) in sorted(session.judgements.items(), key=lambda kv: kv[0][1]) if lab == label
+        ]
+        claims.append(ClaimRecord(
+            label=label, reference_id=rid, claim=c["claim"], passage=passage,
+            passage_verbatim=passage in session.pool[rid].abstract, kind=c.get("kind", "finding"),
+            answers=answers, stance=session.stance.get(label) if session.judged else None,
+            verification=verification, supporting=supporting.get(label, []), opposing=opposing.get(label, []),
+            assessments=assessments,
+            strength=claim_strength(c.get("kind", "finding"), session.pool[rid], session.assessments[rid].methodology),
+        ))
+
+    relations = []
+    for r in session.relations:
+        a, b = r.a.rpartition("#")[0], r.b.rpartition("#")[0]
+        relations.append(RelationRecord(
+            a=r.a, b=r.b, relation=r.relation, point=r.point, counted=frozenset((r.a, r.b)) in counted_pairs,
+            shared_origin=a == b or (a in groups and groups.get(a) == groups.get(b)),
+        ))
+    return sources, claims, relations
 
 
 def _as_reference(session: DiscoverySession, item: DiscoveredItem, groups: dict[str, int]) -> dict[str, Any]:
@@ -545,8 +925,16 @@ def _describe(report: CompletionReport) -> str:
         lines.append("Gaps: " + "; ".join(g[:220] for g in report.gaps))
     if report.next_actions:
         lines.append("Useful next: " + " | ".join(report.next_actions))
+    elif report.status == "saturated" and report.saturation_reason == "strategies_exhausted":
+        lines.append("Saturated: the planner's search strategies for the open questions are used up. That does not "
+                     "mean the questions cannot be answered. Try one materially different concept of your own, or "
+                     "finish and keep the gaps in mind.")
+    elif report.status == "saturated" and report.saturation_reason == "evidence_insufficient":
+        lines.append("Saturated: several different strategies on several sources found no answering evidence. "
+                     "Finish and report the open questions as insufficiently evidenced.")
     elif report.status == "saturated":
-        lines.append("More searching is unlikely to help. Finish and keep the gaps in mind.")
+        reason = (report.saturation_reason or "").replace("_", " ")
+        lines.append(f"Saturated ({reason}). More searching is unlikely to help. Finish and keep the gaps in mind.")
     else:
         lines.append("All criteria are met. Finish.")
     return "\n".join(lines)

@@ -14,9 +14,10 @@ import asyncio
 import json
 import logging
 import re
+import time
 import weakref
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -93,12 +94,90 @@ class LLMFailureError(RuntimeError):
     """The model is required (ALLOW_OFFLINE_FALLBACK=false) but is not configured or a call failed."""
 
 
-def _sign_in_error(provider: str | None) -> LLMFailureError:
+ProviderErrorCategory = Literal[
+    "invalid_request",  # The provider rejected the request itself (HTTP 400/404/422): retrying the same request is useless.
+    "authentication",  # Missing, invalid or unauthorised key (401/403, or Google's 400 "API key not valid").
+    "rate_limit",  # 429 that a bounded wait did not cure.
+    "quota_exhausted",  # 429 for a daily quota: waiting minutes cannot help.
+    "server",  # 5xx, 408 or 409 after bounded retries.
+    "timeout",
+    "network",
+    "empty_response",  # 200 without any text.
+    "malformed_response",  # 200 whose body is not the documented shape.
+]
+_RETRYABLE: set[str] = {"rate_limit", "server", "timeout", "network", "empty_response", "malformed_response"}
+
+
+class ProviderError(LLMFailureError):
+    """One classified model-provider failure. Carries what is needed to diagnose it, never a key or header value."""
+
+    def __init__(
+        self, category: ProviderErrorCategory, provider: str | None, model: str | None, message: str,
+        status: int | None = None, latency_ms: float | None = None, attempts: int = 1,
+    ) -> None:
+        self.category, self.provider, self.model, self.status = category, provider, model, status
+        self.provider_message, self.latency_ms, self.attempts = message, latency_ms, attempts
+        where = f"{provider} {model}".strip()
+        code = f" HTTP {status}" if status else ""
+        super().__init__(f"{where} {category}{code} after {attempts} attempt(s): {message}")
+
+    @property
+    def retryable(self) -> bool:
+        return self.category in _RETRYABLE
+
+    def details(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider, "model": self.model, "category": self.category, "status": self.status,
+            "message": self.provider_message, "latency_ms": self.latency_ms, "attempts": self.attempts,
+        }
+
+
+def _redact(text: str, *secrets: str | None) -> str:
+    """Remove key values and credential-looking tokens from provider text before it is logged or stored."""
+    for secret in secrets:
+        if secret and len(secret) >= 6:
+            text = text.replace(secret, "[redacted]")
+    text = re.sub(r"(?i)(bearer\s+)[\w\-.~+/]+=*", r"\1[redacted]", text)
+    return re.sub(r"(?i)((?:api[_-]?)?key[=:]\s*)[\w\-]{8,}", r"\1[redacted]", text)
+
+
+def provider_message(response: httpx.Response, *secrets: str | None) -> str:
+    """The provider's own explanation of an error, from its JSON body (Google and OpenAI shapes), redacted."""
+    try:
+        body: Any = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, list) and body:
+        body = body[0]
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        parts = [str(error.get(k)) for k in ("status", "code", "type", "message") if error.get(k)]
+        # Google's quota errors may carry only "details" (quota ID, retry delay): keep those rather than nothing.
+        text = ": ".join(dict.fromkeys(parts)) or json.dumps(error)[:600]
+    else:
+        text = response.text
+    return _redact(" ".join(text.split())[:600], *secrets) or f"HTTP {response.status_code} with an empty body"
+
+
+def _http_category(response: httpx.Response) -> ProviderErrorCategory:
+    code = response.status_code
+    if code in (401, 403) or (code == 400 and "API key not valid" in response.text):
+        return "authentication"
+    if code == 429:
+        return "quota_exhausted" if re.search(r"PerDay|per day", response.text) else "rate_limit"
+    if code in (408, 409) or code >= 500:
+        return "server"
+    return "invalid_request"
+
+
+def _sign_in_error(provider: str | None, model: str | None = None, status: int | None = None) -> ProviderError:
     names = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}
     key = names.get(provider or "", "the API key")
-    return LLMFailureError(
+    return ProviderError(
+        "authentication", provider, model,
         f"Cannot sign in to {provider}: {key} is missing or was refused. Set a valid {key} in .env, "
-        "or choose another provider with LLM_PROVIDER (gemini or anthropic)."
+        "or choose another provider with LLM_PROVIDER (gemini or anthropic).",
+        status=status,
     )
 
 
@@ -129,6 +208,12 @@ class LLMClient:
         so the caller can fall back.
         """
         if not self.settings.allow_offline_fallback:
+            if isinstance(exc, ProviderError):
+                # Keep the classification, so the ReAct engine can stop and preserve the partial investigation.
+                raise ProviderError(
+                    exc.category, exc.provider, exc.model, f"{agent}: {exc.provider_message}", exc.status,
+                    exc.latency_ms, exc.attempts,
+                ) from exc
             raise LLMFailureError(
                 f"{agent}: the {self.provider} call failed ({type(exc).__name__}: {exc}). "
                 "Offline fallback is disabled (ALLOW_OFFLINE_FALLBACK=false)."
@@ -205,13 +290,31 @@ class LLMClient:
                 output_config={"effort": self.settings.anthropic_effort},
                 messages=[{"role": "user", "content": user_prompt}],
             )
-        except anthropic.AuthenticationError as exc:
-            raise _sign_in_error("anthropic") from exc
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
+            raise _sign_in_error("anthropic", self.settings.anthropic_model, getattr(exc, "status_code", None)) from exc
         except TypeError as exc:
             # Without any credentials the SDK raises a bare TypeError about its "authentication method".
             if "authentication" not in str(exc):
                 raise
             raise _sign_in_error("anthropic") from exc
+        except anthropic.APIError as exc:
+            # The SDK has already retried 408/409/429/5xx; classify what is left so callers can act on it.
+            status = getattr(exc, "status_code", None)
+            if isinstance(exc, anthropic.APITimeoutError):
+                category: ProviderErrorCategory = "timeout"
+            elif isinstance(exc, anthropic.APIConnectionError):
+                category = "network"
+            elif status == 429:
+                category = "rate_limit"
+            elif status is not None and (status >= 500 or status in (408, 409)):
+                category = "server"
+            else:
+                category = "invalid_request"
+            message = _redact(str(getattr(exc, "message", exc)), self.settings.anthropic_api_key)[:600]
+            raise ProviderError(
+                category, "anthropic", self.settings.anthropic_model, message, status=status,
+                attempts=self.settings.llm_max_retries + 1,
+            ) from exc
         if response.stop_reason == "refusal":
             details = getattr(response, "stop_details", None)
             category = getattr(details, "category", None)
@@ -254,35 +357,60 @@ class LLMClient:
         headers = {"Authorization": f"Bearer {api_key}"}
         client = self._openai_client()
         url = f"{base_url}/chat/completions"
-        last_exc: Exception | None = None
+        provider = self.provider
+        started = time.monotonic()
+
+        def fail(category: ProviderErrorCategory, message: str, attempt: int, status: int | None = None) -> ProviderError:
+            return ProviderError(
+                category, provider, model, message, status=status,
+                latency_ms=round((time.monotonic() - started) * 1000, 1), attempts=attempt + 1,
+            )
+
         for attempt in range(retries + 1):
             delay: float | None = min(backoff_base * 2**attempt, 8.0)
+            last = attempt == retries
             try:
                 response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                choice = response.json()["choices"][0]
-                text = choice["message"].get("content")
-                if text:
-                    return text
-                reason = choice.get("finish_reason")
-                last_exc = RuntimeError(f"{model} returned no text (finish_reason={reason})")
-                # An empty answer that claims to be finished is a glitch; a cut-off or blocked one would repeat.
-                if reason != "stop" or attempt == retries:
-                    raise last_exc
-            except httpx.HTTPStatusError as exc:
-                code = exc.response.status_code
-                # Google answers an invalid key with 400 instead of 401.
-                if code == 401 or (code == 400 and "API key not valid" in exc.response.text):
-                    raise _sign_in_error(self.provider) from exc
-                if not (code in (408, 409, 429) or code >= 500) or attempt == retries:
-                    raise
-                delay = _retry_delay(exc.response, attempt, backoff_base)
-                if delay is None:
-                    raise
-                last_exc = exc
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                if attempt == retries:
-                    raise
-                last_exc = exc
+            except httpx.TimeoutException as exc:
+                error = fail("timeout", f"No answer within {s.llm_timeout_seconds:g}s ({type(exc).__name__})", attempt)
+            except httpx.TransportError as exc:
+                error = fail("network", f"{type(exc).__name__}: {_redact(str(exc), api_key)[:300]}", attempt)
+            else:
+                try:
+                    response.raise_for_status()
+                    status_error = None
+                except httpx.HTTPStatusError as exc:
+                    status_error = exc
+                if status_error is not None:
+                    category = _http_category(response)
+                    message = provider_message(response, api_key)
+                    if category == "authentication":
+                        raise _sign_in_error(provider, model, response.status_code) from fail(category, message, attempt, response.status_code)
+                    error = fail(category, message, attempt, response.status_code)
+                    if error.retryable and not last:
+                        delay = _retry_delay(response, attempt, backoff_base)
+                        if delay is None:  # A daily quota: waiting cannot help.
+                            error = fail("quota_exhausted", message, attempt, response.status_code)
+                else:
+                    try:
+                        choice = response.json()["choices"][0]
+                        text = choice["message"].get("content")
+                        reason = choice.get("finish_reason")
+                    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                        error = fail("malformed_response", f"Unexpected response shape ({type(exc).__name__}): "
+                                     f"{_redact(response.text[:200], api_key)}", attempt, response.status_code)
+                    else:
+                        if text:
+                            return text
+                        error = fail("empty_response", f"{model} returned no text (finish_reason={reason})", attempt)
+                        # An empty answer that claims to be finished is a glitch; a cut-off or blocked one would repeat.
+                        if reason != "stop":
+                            raise error
+            logger.warning(
+                "LLM call failed provider=%s model=%s attempt=%d/%d category=%s status=%s message=%s",
+                provider, model, attempt + 1, retries + 1, error.category, error.status, error.provider_message[:300],
+            )
+            if not error.retryable or last or delay is None:
+                raise error
             await asyncio.sleep(delay)
-        raise RuntimeError(f"{model} request failed") from last_exc
+        raise AssertionError("unreachable: the last attempt always returns or raises")

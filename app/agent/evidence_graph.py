@@ -124,8 +124,10 @@ def evidence_confidence(
         caps.append((0.60, "Sources contradict each other."))
     if not judged:
         caps.append((0.60, "Agreement was estimated from wording, not judged by a model."))
-    if coverage < 1:
-        reasons.append(f"{coverage:.0%} of the research questions are answered.")
+    if coverage < 0.5:
+        caps.append((0.60, f"Only {coverage:.0%} of the research questions are answered."))
+    elif coverage < 1:
+        caps.append((0.75, f"{coverage:.0%} of the research questions are answered; the rest are open."))
     reasons += [why for _, why in caps[1:]]
     return round(min(score, *(cap for cap, _ in caps), 0.95), 2), reasons
 

@@ -134,7 +134,7 @@ Sections 1–7 describe the verified core pipeline and baseline measurements. Se
 AgentOs/
 ├── app/
 │   ├── main.py                     # FastAPI app ("AgentOs Sensei API", v0.1.0) + /health
-│   ├── config.py                   # Settings (pydantic-settings): API keys, paths, 1080x1920@24fps, safe zones
+│   ├── config.py                   # Settings (py`dantic-settings): API keys, paths, 1080x1920@24fps, safe zones
 │   ├── schemas.py                  # All shared Pydantic models & enums
 │   ├── cli.py                      # Async argparse CLI entrypoint (python -m app.cli)
 │   ├── api/

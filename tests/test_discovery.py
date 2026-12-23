@@ -13,7 +13,7 @@ import pytest
 
 from app.agent.discovery import sources as src
 from app.agent.discovery.analysis import assess, independent_groups, is_same_work, merge_works, possible_conflict, same_author
-from app.agent.discovery.judge import EvidenceReview, ScreenResponse
+from app.agent.discovery.judge import FocusVerdict, EvidenceReview, ScreenResponse
 from app.agent.discovery.models import DiscoveredItem, ResearchQuestion, SearchSpec, SourceKind
 from app.agent.discovery.planning import QueryPlanner, is_redundant, topic_pillar
 from app.agent.discovery.session import MAX_SEARCHES, DiscoveryToolkit
@@ -158,8 +158,11 @@ def test_github_and_hackernews_adapters_return_context_only():
     assert not gh.is_academic and not hn.is_academic
 
 
-def test_default_registry_has_the_six_sources():
-    assert default_registry(Settings()).names() == ["openalex", "crossref", "semantic_scholar", "arxiv", "github", "hackernews"]
+def test_default_registry_has_the_ten_sources():
+    assert default_registry(Settings()).names() == [
+        "openalex", "crossref", "semantic_scholar", "arxiv", "github", "hackernews",
+        "wikipedia", "mediawiki", "huggingface", "huggingface_models",
+    ]
 
 
 # --------------------------------------------------------------------------- deduplication and evaluation
@@ -341,16 +344,30 @@ def test_off_subject_finding_does_not_count(tmp_path):
     assert kit.evaluator.evaluate(kit.session(state)).independent_sources == 0
 
 
-def test_discovery_saturates_after_two_rounds_without_anything_new(tmp_path):
+def test_discovery_saturates_only_when_untried_strategies_are_used_up(tmp_path):
+    """Two rounds without anything new used to end the search although only the wording had changed (the live
+    "What is machine learning?" run). Now low novelty retires a concept; the planner offers a different one until its
+    strategies run out, never repeats a concept on a source, and then says why it stopped."""
     kit = toolkit(tmp_path, registry(openalex=returns(item())))
     state = ReActState(task=TASK, agent_name="t")
     ask = lambda q: ("discover", {"questions": QUESTIONS, "searches": [spec("openalex", q)]})  # noqa: E731
-    run_tools(kit, state, ask("caffeine reaction time"), ("extract_evidence", {"reference_ids": ["doi:10.1/a"]}), ask("coffee alertness"))
-    assert kit.evaluator.evaluate(kit.session(state)).status == "continue"
-    run_tools(kit, state, ask("stimulant psychomotor vigilance"))
-    report = kit.evaluator.evaluate(kit.session(state))
-    assert report.status == "saturated" and report.gaps and report.last_round_novelty == 0.0
-
+    run_tools(kit, state, ask("caffeine reaction time"), ("extract_evidence", {"reference_ids": ["doi:10.1/a"]}),
+              ask("coffee alertness"), ask("stimulant psychomotor vigilance"))
+    session = kit.session(state)
+    report = kit.evaluator.evaluate(session)
+    assert report.status == "continue" and report.last_round_novelty == 0.0
+    for _ in range(12):
+        found = re.search(r"discover (\w+): '([^']+)' \((\w+), question (\d+)\) \[(\w+):", " | ".join(report.next_actions))
+        if report.status != "continue" or not found:
+            break
+        assert found[5] in ("direct", "source_type", "subconcept", "synonym")  # Every suggestion names its strategy.
+        run_tools(kit, state, ("discover", {"searches": [
+            {"source": found[1], "query": found[2], "perspective": found[3], "question": int(found[4])}]}))
+        report = kit.evaluator.evaluate(session)
+    assert report.status == "saturated" and report.gaps
+    assert report.saturation_reason in ("strategies_exhausted", "budget_exhausted")  # Never "the evidence is missing".
+    ran = [(r.source, r.concept) for r in session.records if r.ran]
+    assert len(ran) == len(set(ran))
 
 def test_search_budget_is_a_hard_limit(tmp_path):
     search = AsyncMock(return_value=[])
@@ -658,6 +675,10 @@ def test_verdicts_are_stable_and_side_agreement_does_not_verify_the_topic(tmp_pa
     def judge(schema, prompt):
         if schema is ScreenResponse:
             return hearts_judge()(schema, prompt)
+        if schema is FocusVerdict:
+            return {"helpful": []}  # The narrow per-question check; this test is about the full review.
+        if schema is not EvidenceReview:
+            return {}  # The synthesis.
         calls.append(prompt)
         names = re.findall(r"^(C\d+) \[", prompt, re.M)
         return {"claims": [{"claim": c, "answers": [0, 1] if len(calls) == 1 else [1]} for c in names],
@@ -751,6 +772,8 @@ def test_opposite_results_on_the_topic_are_a_contradiction(tmp_path):
     def judge(schema, prompt):
         if schema is ScreenResponse:
             return {"results": [{"result": 1, "fit": "direct"}, {"result": 2, "fit": "direct"}]}
+        if schema is FocusVerdict:  # The topic check: both trials are about exactly caffeine and reaction time.
+            return {"helpful": re.findall(r"^(C\d+) ", prompt.split("CLAIMS:")[1], re.M)}
         rows = re.findall(r"^(C\d+) \[source: .*?\] (.*)$", prompt, re.M)
         return {"claims": [{"claim": c, "topic": "against" if "no effect" in text else "for"} for c, text in rows]}
 
@@ -765,3 +788,32 @@ def test_what_other_studies_suggest_is_not_the_papers_own_result():
     from app.agent.discovery.judge import SECOND_HAND
     assert SECOND_HAND.search("That is, several studies suggest that bilinguals perform better.")
     assert not SECOND_HAND.search("Our results show that bilinguals performed better than in earlier work.")
+
+
+def test_open_questions_get_a_focused_check(tmp_path):
+    """Live run: calibration results never counted for the calibration question, because one review judged every
+    claim against every question at once. An open question is now checked on its own; answers are only added."""
+    focus_prompts = []
+    base = hearts_judge()
+
+    def judge(schema, prompt):
+        if schema is FocusVerdict:
+            focus_prompts.append(prompt)
+            names = dict(re.findall(r"^(C\d+) (.*)$", prompt.split("CLAIMS:")[1], re.M))
+            return {"helpful": [c for c, text in names.items() if "magnesium" in text]}
+        if schema is EvidenceReview:
+            verdict = base(schema, prompt)
+            for c in verdict["claims"]:
+                c["answers"] = [a for a in c["answers"] if a != 2]  # The broad review misses Q2.
+            return verdict
+        if schema is ScreenResponse:
+            return base(schema, prompt)
+        return {}
+
+    reg = registry(openalex=returns(ANSWER, ANESTHETIC), crossref=returns(CONFIRMS))
+    result, _ = run_agent(tmp_path, reg, read_all("doi:gills", "doi:mgcl"), HEARTS, judge=judge)
+    answered = result.discovery["completion"]["answered_by"]
+    assert focus_prompts and all("QUESTION:" in p for p in focus_prompts)
+    assert answered.get("2") == ["doi:mgcl#1"] and "doi:mgcl#1" not in answered.get("0", [])
+    decision = result.discovery["decision"]
+    assert decision["state"] in ("complete", "partially_complete", "saturated") and result.discovery["audit"]["checks_run"]

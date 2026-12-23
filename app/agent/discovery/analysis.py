@@ -96,6 +96,8 @@ _CREDIBILITY = {
     SourceKind.PEER_REVIEWED: 0.75,
     SourceKind.PREPRINT: 0.50,
     SourceKind.SCHOLARLY_OTHER: 0.45,
+    # Edited and sourced, but tertiary: good for what a term means, never a finding's primary support.
+    SourceKind.REFERENCE_WORK: 0.55,
     SourceKind.IMPLEMENTATION: 0.30,
     SourceKind.DISCUSSION: 0.15,
 }
@@ -114,11 +116,14 @@ def assess(item: DiscoveredItem, task: str, query: str, today: date | None = Non
     method, method_score = "not stated", 0.3
     strength = 0.0
     credibility = _CREDIBILITY[item.kind]
-    if item.is_academic:
+    if item.kind == SourceKind.REFERENCE_WORK:
+        method, method_score = "reference work (secondary)", 0.5
+    elif item.is_academic:
         for label, score, pattern in _METHODS:
             if re.search(pattern, text, re.I):
                 method, method_score = label, score
                 break
+    if item.is_academic:
         strength = min(1.0, max((finding_strength(s) for s in _split_sentences(item.abstract)), default=0) / 4)
         strength = max(0.0, strength)
         # Stars, points and comments are popularity, so only scholarly citations count here.

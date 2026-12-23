@@ -14,6 +14,14 @@ import { AuditorPage, MemoryPage } from './pages/UnavailableModules';
 import { ResearchDetailPage } from './pages/ResearchDetailPage';
 import { ResearchPage } from './pages/ResearchPage';
 import { RunDetailPage } from './pages/RunDetailPage';
+import {
+  ComparePage,
+  InvestigationPage,
+  InvestigationsPage,
+  ResearchConsolePage,
+  StudioSectionPage,
+  StudioSettingsPage,
+} from './pages/ResearchStudioPages';
 import { RunsPage } from './pages/RunsPage';
 import { StudioPage } from './pages/StudioPage';
 import { SystemPage } from './pages/SystemPage';
@@ -94,6 +102,14 @@ export function AppRoutes() {
           <Route path="/auditor" element={<AuditorPage />} />
           <Route path="/improvements" element={<ImprovementsPage />} />
           <Route path="/approvals" element={<ApprovalsPage />} />
+          <Route path="/research-studio" element={<ResearchConsolePage />} />
+          <Route path="/research-studio/evidence" element={<StudioSectionPage section="evidence" />} />
+          <Route path="/research-studio/graph" element={<StudioSectionPage section="graph" />} />
+          <Route path="/research-studio/evaluation" element={<StudioSectionPage section="evaluation" />} />
+          <Route path="/research-studio/settings" element={<StudioSettingsPage />} />
+          <Route path="/investigations" element={<InvestigationsPage />} />
+          <Route path="/investigations/compare" element={<ComparePage />} />
+          <Route path="/investigations/:runId" element={<InvestigationPage />} />
           <Route path="/research" element={<ResearchPage />} />
           <Route path="/research/:runId" element={<ResearchDetailPage />} />
           <Route path="/memory" element={<MemoryPage />} />

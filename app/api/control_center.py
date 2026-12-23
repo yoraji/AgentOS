@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from app.agent.performance_intelligence import PerformanceIntelligence, video_growth_index
 from app.control_center.container import ControlCenterContainer, get_container
@@ -37,6 +37,13 @@ from app.control_center.contracts import (
     VideoSummary,
 )
 from app.control_center.events import sse_event_generator
+from app.control_center.investigations import (
+    ChallengeRequest,
+    ChallengeResponse,
+    InvestigationCreateRequest,
+    InvestigationDetail,
+    InvestigationSummary,
+)
 from app.control_center.security import ControlCenterError, resolve_artifact_path
 from app.schemas import ContentPillar
 
@@ -354,6 +361,70 @@ def get_evidence(run_id: str, container: ContainerDep) -> dict:
         "evidence_graph": detail.evidence_graph,
         "claim_checks": (detail.quality_reports[-1].get("claim_checks") if detail.quality_reports else []) or [],
     }
+
+
+# ── Research Studio: investigations ──────────────────────────────────────
+@router.post("/investigations", response_model=InvestigationSummary, status_code=202, summary="Start a research-only investigation")
+def start_investigation(body: InvestigationCreateRequest, request: Request, container: ContainerDep) -> InvestigationSummary:
+    _enforce_rate(container, request, "runs")
+    return container.investigations.start(body)
+
+
+@router.get("/investigations", response_model=Page[InvestigationSummary], summary="Investigation history")
+def list_investigations(
+    container: ContainerDep,
+    search: str | None = Query(default=None, max_length=200),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=200),
+) -> Page[InvestigationSummary]:
+    return container.investigations.list_investigations(search=search, page=page, page_size=page_size)
+
+
+@router.get("/investigations/compare", summary="Compare the research quality of two investigations")
+def compare_investigations(
+    container: ContainerDep, a: str = Query(min_length=1, max_length=200), b: str = Query(min_length=1, max_length=200)
+) -> dict:
+    return container.investigations.compare(a, b)
+
+
+@router.get("/investigations/{run_id}", response_model=InvestigationDetail, summary="Questions, sources, claims, relations and trace")
+def get_investigation(run_id: str, container: ContainerDep) -> InvestigationDetail:
+    return container.investigations.detail(run_id)
+
+
+@router.post("/investigations/{run_id}/cancel", response_model=InvestigationSummary, summary="Request cooperative cancellation")
+def cancel_investigation(run_id: str, container: ContainerDep) -> InvestigationSummary:
+    return container.investigations.cancel(run_id)
+
+
+@router.get("/investigations/{run_id}/report", summary="Structured final research report")
+def investigation_report(run_id: str, container: ContainerDep) -> dict:
+    return container.investigations.report(run_id)
+
+
+@router.get("/investigations/{run_id}/metrics", summary="Research-quality and execution metrics (unmeasured = not_evaluated)")
+def investigation_metrics(run_id: str, container: ContainerDep) -> dict:
+    return container.investigations.metrics(run_id)
+
+
+@router.get("/investigations/{run_id}/export", summary="Export the research as JSON or Markdown")
+def export_investigation(
+    run_id: str, container: ContainerDep, format: str = Query(default="json", pattern="^(json|markdown)$")
+) -> Response:
+    if format == "markdown":
+        body = container.investigations.export_markdown(run_id)
+        return Response(body, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{run_id}.md"'})
+    data = {"report": container.investigations.report(run_id),
+            "investigation": container.investigations.detail(run_id).model_dump(mode="json")}
+    return Response(json.dumps(data, indent=2, ensure_ascii=False), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="{run_id}.json"'})
+
+
+@router.post("/investigations/{run_id}/challenge", response_model=ChallengeResponse, summary="Question the research: answer from the record or start a linked follow-up")
+def challenge_investigation(run_id: str, body: ChallengeRequest, request: Request, container: ContainerDep) -> ChallengeResponse:
+    _enforce_rate(container, request, "runs")
+    return container.investigations.challenge(run_id, body)
 
 
 # ── Unavailable subsystems (explicit, never mocked) ──────────────────────

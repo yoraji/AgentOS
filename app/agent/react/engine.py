@@ -3,7 +3,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from app.agent.llm import LLMClient
+from app.agent.llm import LLMClient, ProviderError
 from app.agent.react.context import ContextBuilder
 from app.agent.react.executor import ToolExecutor
 from app.agent.react.observation import ObservationHandler
@@ -160,6 +160,11 @@ class ReActEngine:
                         objection = await self.final_check(state, decision.final or {})
                     if objection and final_rejections < MAX_FINAL_REJECTIONS:
                         final_rejections += 1
+                        self._emit(
+                            emit_cb,
+                            "agent.final_rejected",
+                            {"agent_name": agent_name, "rejection": final_rejections, "objection": objection[:2000]},
+                        )
                         state.steps.append(
                             ReActStep(
                                 index=len(state.steps) + 1,
@@ -172,6 +177,11 @@ class ReActEngine:
                         continue
                     # Say so when the agent insisted on stopping early, instead of reporting a normal finish.
                     state.stop_reason = "final_answer_with_open_gaps" if objection else "final_answer"
+                    self._emit(
+                        emit_cb,
+                        "agent.final_accepted",
+                        {"agent_name": agent_name, "open_gaps": bool(objection), "stop_reason": state.stop_reason},
+                    )
                     state.artifacts["final"] = decision.final or {}
                     state.steps.append(
                         ReActStep(
@@ -229,6 +239,18 @@ class ReActEngine:
                 {"agent_name": agent_name, "stop_reason": "cancelled_by_user", "error": "Cancelled by user"},
             )
             raise
+        except ProviderError as exc:
+            # The model provider failed in a classified way (a decision, the finish check or a tool's judge call).
+            # Everything gathered so far stays in ``state``; the caller decides what that partial work is worth.
+            state.stop_reason = "provider_failure"
+            state.artifacts["provider_error"] = exc.details()
+            state.steps.append(ReActStep(
+                index=len(state.steps) + 1, thought="The model provider failed.", status="error",
+                observation=f"Provider failure ({exc.category}): {exc.provider_message}"[:1000],
+            ))
+            self._emit(emit_cb, "agent.provider_failed", {"agent_name": agent_name, **exc.details()})
+            self._emit(emit_cb, "execution.stopped", {"agent_name": agent_name, "stop_reason": state.stop_reason})
+            return state
         except Exception as exc:
             self._emit(
                 emit_cb,

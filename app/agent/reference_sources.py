@@ -430,8 +430,24 @@ async def query_openalex(
         return [w for w in works if w is not None]
 
 
+# Text that providers put into abstracts but that states nothing: venue headers, copyright and licence lines, links.
+_NOT_A_STATEMENT = re.compile(
+    r"^\s*(?:(?:in\s+)?proceedings\b|copyright\b|©|\(c\)\s*\d|published by\b|this (?:article|work) is licensed\b|"
+    r"https?://|doi:)", re.I,
+)
+
+
+def is_statement(sentence: str) -> bool:
+    """False for venue headers, licence lines and author lists ("Ann Lee, Bo Chan, Cy Diaz, ...")."""
+    if _NOT_A_STATEMENT.search(sentence):
+        return False
+    words = re.findall(r"[A-Za-z][\w'-]*", sentence)
+    capitalised = sum(w[0].isupper() for w in words)
+    return not (sentence.count(",") >= 3 and words and capitalised / len(words) > 0.6)
+
+
 def extract_reference_claims(abstract: str, url: str) -> dict[str, Any]:
-    sentences = _split_sentences(abstract)
+    sentences = [x for x in _split_sentences(abstract) if is_statement(x)]
     limitations = [x for x in sentences if any(m in x.lower() for m in LIMITATION_MARKERS)][:3]
     rest = [x for x in sentences if x not in limitations]
     findings = sorted((x for x in rest if finding_strength(x) > 0), key=finding_strength, reverse=True)[:3]

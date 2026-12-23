@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     semantic_scholar_api_key: str | None = None
     # Successful discovery searches are reused from output/.discovery_cache for this long; 0 disables the cache.
     discovery_cache_hours: float = 24.0
+    # Encyclopedia and open-textbook sources (no key needed). MEDIAWIKI_API_URL may point at any MediaWiki
+    # api.php; the default is Wikibooks, whose open textbooks explain foundational topics.
+    wikipedia_api_url: str = "https://en.wikipedia.org/w/api.php"
+    mediawiki_api_url: str = "https://en.wikibooks.org/w/api.php"
+    # Optional Hugging Face token; the public papers and models search works without one.
+    huggingface_token: str | None = None
 
     elevenlabs_api_key: str | None = None
     elevenlabs_voice_id: str | None = None

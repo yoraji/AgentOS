@@ -19,6 +19,9 @@ const ICONS: Record<string, string> = {
   memory: 'M6 3h12v18l-6-4-6 4z',
   audience: 'M4 19V9M10 19V5M16 19v-7M22 19H2',
   system: 'M12 8a4 4 0 100 8 4 4 0 000-8zM4 12H2m20 0h-2M12 4V2m0 20v-2',
+  console: 'M4 5h16v11H4zM8 20h8M7 9l3 2-3 2M12 13h4',
+  history: 'M12 7v5l3 2M4 12a8 8 0 108-8 8 8 0 00-7 4M4 4v4h4',
+  graph: 'M6 6a2 2 0 100 .1M18 6a2 2 0 100 .1M12 18a2 2 0 100 .1M7.5 7.5l3.5 9M16.5 7.5l-3.5 9M8 6h8',
 };
 
 function NavIcon({ name }: { name: string }) {
@@ -38,6 +41,17 @@ interface NavItem {
 }
 
 const NAV_SECTIONS: Array<{ label: string; items: NavItem[] }> = [
+  {
+    label: 'Research Studio',
+    items: [
+      { to: '/research-studio', label: 'Research Console', icon: 'console', end: true },
+      { to: '/investigations', label: 'Investigations', icon: 'history' },
+      { to: '/research-studio/evidence', label: 'Evidence Explorer', icon: 'research' },
+      { to: '/research-studio/graph', label: 'Research Graph', icon: 'graph' },
+      { to: '/research-studio/evaluation', label: 'Research Evaluation', icon: 'evaluation' },
+      { to: '/research-studio/settings', label: 'Settings', icon: 'system' },
+    ],
+  },
   {
     label: 'Operations',
     items: [
@@ -68,6 +82,14 @@ const NAV_SECTIONS: Array<{ label: string; items: NavItem[] }> = [
 ];
 
 const ROUTE_TITLES: Array<[RegExp, string]> = [
+  [/^\/research-studio\/evidence/, 'Research Studio · Evidence Explorer'],
+  [/^\/research-studio\/graph/, 'Research Studio · Research Graph'],
+  [/^\/research-studio\/evaluation/, 'Research Studio · Research Evaluation'],
+  [/^\/research-studio\/settings/, 'Research Studio · Settings'],
+  [/^\/research-studio/, 'Research Studio · Research Console'],
+  [/^\/investigations\/compare/, 'Research Studio · Compare'],
+  [/^\/investigations\/.+/, 'Research Studio · Investigation'],
+  [/^\/investigations/, 'Research Studio · Investigations'],
   [/^\/$/, 'Command Center'],
   [/^\/agents\/.+/, 'Agent Inspector'],
   [/^\/agents/, 'Agent Observatory'],

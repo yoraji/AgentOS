@@ -207,6 +207,107 @@ async def search_hackernews_source(query: str, limit: int) -> list[DiscoveredIte
     ]
 
 
+_DISAMBIGUATION = re.compile(r"\bmay (?:also )?refer to\b|\bmay mean\b", re.I)
+_WIKI_SITES = {"wikipedia": "Wikipedia", "wikibooks": "Wikibooks", "wikiversity": "Wikiversity"}
+
+
+def _wiki_site(api_url: str) -> tuple[str, str]:
+    """(host, readable site name) for a MediaWiki api.php URL."""
+    host = httpx.URL(api_url).host
+    family = next((name for key, name in _WIKI_SITES.items() if key in host), host)
+    return host, family
+
+
+async def search_mediawiki_source(
+    api_url: str, provider: str, query: str, limit: int, intro_only: bool = True
+) -> list[DiscoveredItem]:
+    """Full-text search on any MediaWiki site (Wikipedia, Wikibooks, ...) through its action API, in one request.
+
+    Each page becomes a reference work: its plain-text lead section (or opening text, for textbook pages that have no
+    lead) is the "abstract". All pages of one wiki share one author, "<site> contributors", so two pages of one wiki can
+    never count as independent confirmation. Wikis state no publication date: ``published`` stays empty and the last
+    revision date goes to ``updated``.
+    """
+    host, site = _wiki_site(api_url)
+    params: dict[str, Any] = {
+        "action": "query", "generator": "search", "gsrsearch": query, "gsrlimit": limit, "gsrnamespace": 0,
+        "prop": "extracts|info|revisions", "rvprop": "timestamp", "explaintext": 1, "exlimit": "max",
+        "inprop": "url", "redirects": 1, "format": "json", "formatversion": 2,
+    }
+    if intro_only:
+        params["exintro"] = 1
+    else:
+        params["exchars"] = 1500
+    data = await _get_json(api_url, params)
+    pages = sorted((data.get("query") or {}).get("pages") or [], key=lambda p: p.get("index", 999))
+    items = []
+    for page in pages:
+        extract = _text(page.get("extract"))[:3000]
+        if len(extract) < 80 or _DISAMBIGUATION.search(extract[:300]):
+            continue  # Disambiguation and stub pages define nothing.
+        revisions = page.get("revisions") or [{}]
+        items.append(DiscoveredItem(
+            reference_id=f"wiki:{host}:{page['pageid']}", provider=provider, kind=SourceKind.REFERENCE_WORK,
+            url=page.get("fullurl") or f"https://{host}/?curid={page['pageid']}", title=page["title"], abstract=extract,
+            authors=[f"{site} contributors"], venue=site,
+            updated=(revisions[0].get("timestamp") or page.get("touched") or "")[:10],
+            source_ids={provider: str(page["pageid"])},
+        ))
+    return items
+
+
+HUGGINGFACE_PAPERS_API = "https://huggingface.co/api/papers/search"
+HUGGINGFACE_MODELS_API = "https://huggingface.co/api/models"
+
+
+def _hf_headers(token: str | None) -> dict[str, str] | None:
+    return {"Authorization": f"Bearer {token}"} if token else None
+
+
+async def search_huggingface_papers_source(query: str, limit: int, token: str | None = None) -> list[DiscoveredItem]:
+    """AI papers indexed by Hugging Face Papers. They are arXiv preprints, so they merge with arXiv results by ID."""
+    data = await _get_json(HUGGINGFACE_PAPERS_API, {"q": query, "limit": limit}, _hf_headers(token))
+    items = []
+    for entry in (data if isinstance(data, list) else [])[:limit]:
+        paper = entry.get("paper") or entry
+        arxiv_id = normalize_arxiv_id(str(paper.get("id") or ""))
+        if not arxiv_id or not paper.get("title"):
+            continue
+        items.append(DiscoveredItem(
+            reference_id=f"arxiv:{arxiv_id}", provider="huggingface", kind=SourceKind.PREPRINT,
+            url=f"https://arxiv.org/abs/{arxiv_id}", title=_text(paper["title"]), abstract=_text(paper.get("summary")),
+            published=(paper.get("publishedAt") or "")[:10],
+            authors=[a["name"] for a in (paper.get("authors") or []) if a.get("name") and not a.get("hidden")][:8],
+            venue="arXiv", arxiv_id=arxiv_id, source_ids={"huggingface": str(paper["id"])},
+            engagement={"upvotes": int(paper.get("upvotes") or 0)},
+        ))
+    return items
+
+
+async def search_huggingface_models_source(query: str, limit: int, token: str | None = None) -> list[DiscoveredItem]:
+    """Models on the Hugging Face Hub: what exists and is used in practice. Context only, never evidence."""
+    data = await _get_json(
+        HUGGINGFACE_MODELS_API, {"search": query, "limit": limit, "sort": "downloads", "direction": -1}, _hf_headers(token),
+    )
+    items = []
+    for model in (data if isinstance(data, list) else [])[:limit]:
+        model_id = model.get("id") or model.get("modelId")
+        if not model_id:
+            continue
+        task, library = model.get("pipeline_tag"), model.get("library_name")
+        tags = [t for t in model.get("tags") or [] if ":" not in t][:6]
+        summary = ", ".join(x for x in (f"task: {task}" if task else "", f"library: {library}" if library else "",
+                                         f"tags: {' '.join(tags)}" if tags else "") if x)
+        items.append(DiscoveredItem(
+            reference_id=f"hf:{model_id}", provider="huggingface_models", kind=SourceKind.IMPLEMENTATION,
+            url=f"https://huggingface.co/{model_id}", title=model_id, abstract=summary,
+            published=(model.get("createdAt") or "")[:10], categories=tags[:5],
+            source_ids={"huggingface_models": model_id},
+            engagement={"downloads": int(model.get("downloads") or 0), "likes": int(model.get("likes") or 0)},
+        ))
+    return items
+
+
 # --------------------------------------------------------------------------- registry
 SearchFn = Callable[[str, int], Awaitable[list[DiscoveredItem]]]
 
@@ -272,6 +373,20 @@ def default_registry(settings: Settings) -> SourceRegistry:
     async def semantic_scholar(query: str, limit: int) -> list[DiscoveredItem]:
         return await search_semantic_scholar_source(query, limit, settings.semantic_scholar_api_key)
 
+    async def wikipedia(query: str, limit: int) -> list[DiscoveredItem]:
+        return await search_mediawiki_source(settings.wikipedia_api_url, "wikipedia", query, limit, intro_only=True)
+
+    async def mediawiki(query: str, limit: int) -> list[DiscoveredItem]:
+        # Textbook chapters often have no lead section, so their opening text is read instead.
+        return await search_mediawiki_source(settings.mediawiki_api_url, "mediawiki", query, limit, intro_only=False)
+
+    async def huggingface(query: str, limit: int) -> list[DiscoveredItem]:
+        return await search_huggingface_papers_source(query, limit, settings.huggingface_token)
+
+    async def huggingface_models(query: str, limit: int) -> list[DiscoveredItem]:
+        return await search_huggingface_models_source(query, limit, settings.huggingface_token)
+
+    textbooks = _wiki_site(settings.mediawiki_api_url)[1]
     has_key = bool(settings.semantic_scholar_api_key)
     registry = SourceRegistry()
     for source in (
@@ -285,6 +400,16 @@ def default_registry(settings: Settings) -> SourceRegistry:
         DiscoverySource("arxiv", "preprints: AI, CS, physics, maths", search_arxiv_source, ("evidence", "critical"), 3.0),
         DiscoverySource("github", "software implementations; context only", search_github_source, ("practical",)),
         DiscoverySource("hackernews", "developer opinion; context only", search_hackernews_source, ("human", "practical")),
+        DiscoverySource(
+            "wikipedia", "encyclopedia articles: definitions and overviews of established concepts (secondary source)",
+            wikipedia, ("evidence", "practical"),
+        ),
+        DiscoverySource(
+            "mediawiki", f"{textbooks} pages via the MediaWiki API: open textbooks and tutorials (secondary source)",
+            mediawiki, ("evidence", "practical"),
+        ),
+        DiscoverySource("huggingface", "AI/ML papers on Hugging Face Papers (arXiv preprints)", huggingface, ("evidence", "critical")),
+        DiscoverySource("huggingface_models", "models on the Hugging Face Hub; context only", huggingface_models, ("practical",)),
     ):
         registry.register(source)
     return registry

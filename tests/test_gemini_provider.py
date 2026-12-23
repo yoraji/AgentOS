@@ -6,7 +6,7 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from app.agent.llm import LLMClient
+from app.agent.llm import LLMClient, ProviderError
 from app.config import Settings
 
 
@@ -70,7 +70,8 @@ def test_spent_daily_quota_fails_at_once():
     spent = httpx.Response(429, json=[{"error": {"details": [
         {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}, {"retryDelay": "5s"}]}}])
     result, requests, sleeps = _run([spent])
-    assert isinstance(result, httpx.HTTPStatusError)
+    assert isinstance(result, ProviderError) and result.category == "quota_exhausted" and result.status == 429
+    assert "PerDay" in result.provider_message  # The provider's own reason is kept for diagnosis.
     assert (len(requests), sleeps) == (1, [])
 
 

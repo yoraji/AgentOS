@@ -8,7 +8,12 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.discovery.session import DiscoverArgs, DiscoveryToolkit, ExtractEvidenceArgs
+from app.agent.discovery.audit import audit_research
+from app.agent.discovery.models import DiscoveryReport
+from app.agent.discovery.outcome import ResearchController, question_outcomes
+from app.agent.discovery.synthesis import synthesize
 from app.agent.evidence_graph import EvidenceGraph, evidence_confidence
+from app.agent.llm import LLMFailureError, ProviderError
 from app.agent.react import ReActEngine, ReActState, ToolRegistry
 from app.agent.react.engine import CancelCheck, ReActEventCallback
 from app.agent.react.state import ReActDecision
@@ -820,6 +825,26 @@ class ResearchAgent:
         # Comparing findings needs every claim of a 5-paper extraction in view, and none of them cut short.
         self.engine.observations.max_observation_chars = 9000
 
+    async def _conclude(
+        self, task: str, report: DiscoveryReport, confidence: float | None, stop_reason: str | None
+    ) -> DiscoveryReport:
+        """Synthesis, independent audit and the controller's decision, stored with the evidence they judge."""
+        questions = question_outcomes(report)
+        # After a provider failure no further model call is made: the synthesis is assembled from the evidence only.
+        llm = None if self.discovery.model_failed else self.engine.llm
+        synthesis = await synthesize(llm, task, report, questions)
+        audit = audit_research(report, synthesis, questions, confidence)
+        decision = ResearchController.decide(report, stop_reason, audit)
+        self.discovery._emit("research.synthesis_ready", {
+            "written_by": synthesis.written_by, "direct_answer": [s.model_dump() for s in synthesis.direct_answer],
+            "rejected": [r.model_dump() for r in synthesis.rejected], "cannot_establish": synthesis.cannot_establish,
+        })
+        self.discovery._emit("research.audit_completed", audit.model_dump())
+        return report.model_copy(update={
+            "synthesis": synthesis.model_dump(mode="json"), "audit": audit.model_dump(mode="json"),
+            "decision": decision.model_dump(mode="json"),
+        })
+
     async def run(
         self,
         task: str,
@@ -827,32 +852,67 @@ class ResearchAgent:
         *,
         on_event: ReActEventCallback | None = None,
         cancel_check: CancelCheck | None = None,
+        objectives: str | None = None,
     ) -> ResearchResponse:
         self.engine.max_iterations = max_iterations
         self.policy.max_iterations = max_iterations
-        state = await self.engine.run(
-            agent_name="ResearchAgent",
-            task=task,
-            on_event=on_event,
-            cancel_check=cancel_check,
-        )
-        final = state.artifacts.get("final") or {}
-        discovery = None
-        # Every run led by a model is judged the same way, whichever tools it used.
-        if "discovery" in state.artifacts or ("grounded_brief" not in state.artifacts and self.engine.llm.available):
-            try:
-                brief, report = await self.discovery.build_brief(state, final)
-            except ValueError as exc:
-                errors = [s.observation[:300] for s in state.steps if s.status == "error"]
-                raise RuntimeError(
-                    f"Research found no usable evidence for {state.task!r}: {exc}."
-                    + (f" Last tool error: {errors[-1]}" if errors else "")
-                ) from exc
-            discovery = report.model_dump(mode="json")
-            brief = _apply_editorial(brief, final)
-        elif "grounded_brief" in state.artifacts:
+        self.discovery.on_event = on_event
+        try:
+            state = await self.engine.run(
+                agent_name="ResearchAgent",
+                task=task,
+                initial_artifacts={"objectives": objectives.strip()} if objectives and objectives.strip() else None,
+                on_event=on_event,
+                cancel_check=cancel_check,
+            )
+            final = state.artifacts.get("final") or {}
+            discovery = None
+            provider_error = state.artifacts.get("provider_error")
+            # The provider failed mid-run: keep and report what was gathered, without asking the model again.
+            self.discovery.model_failed = provider_error is not None
+            # Every run led by a model is judged the same way, whichever tools it used.
+            if "discovery" in state.artifacts or ("grounded_brief" not in state.artifacts and self.engine.llm.available):
+
+                def provider_failed(exc: ProviderError) -> dict[str, Any]:
+                    """The provider failed while the gathered evidence was being judged, after the ReAct loop had
+                    stopped (live: a DNS outage after the time limit). Keep the evidence and stop asking the model."""
+                    state.artifacts["provider_error"] = exc.details()
+                    state.stop_reason = "provider_failure"
+                    self.discovery.model_failed = True
+                    return exc.details()
+
+                try:
+                    try:
+                        brief, report = await self.discovery.build_brief(state, final)
+                    except ProviderError as exc:
+                        provider_error = provider_failed(exc)
+                        brief, report = await self.discovery.build_brief(state, final)
+                except ValueError as exc:
+                    if provider_error is not None:
+                        raise LLMFailureError(
+                            f"The model provider failed before any evidence was extracted for {state.task!r} "
+                            f"({provider_error['category']}, HTTP {provider_error['status']}): {provider_error['message']}"
+                        ) from exc
+                    errors = [s.observation[:300] for s in state.steps if s.status == "error"]
+                    raise RuntimeError(
+                        f"Research found no usable evidence for {state.task!r}: {exc}."
+                        + (f" Last tool error: {errors[-1]}" if errors else "")
+                    ) from exc
+                try:
+                    concluded = await self._conclude(state.task, report, brief.confidence, state.stop_reason)
+                except ProviderError as exc:
+                    provider_error = provider_failed(exc)
+                    concluded = await self._conclude(state.task, report, brief.confidence, state.stop_reason)
+                report = concluded
+                if provider_error is not None:
+                    report = report.model_copy(update={"provider_error": provider_error})
+                discovery = report.model_dump(mode="json")
+                brief = _apply_editorial(brief, final)
+        finally:
+            self.discovery.on_event = None
+        if discovery is None and "grounded_brief" in state.artifacts:
             brief = state.artifacts["grounded_brief"]
-        else:
+        elif discovery is None:
             # Never take sources or claims from a model-written final: only what the tools fetched is evidence.
             papers, references = state.artifacts.get("papers"), state.artifacts.get("references")
             wants_arxiv = is_arxiv_task(state.task)
