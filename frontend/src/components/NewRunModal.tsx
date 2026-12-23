@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, ApiError } from '../api/client';
-import type { RunSummary } from '../types';
+import type { RunSummary, ScoutPick } from '../types';
 import { Modal } from './Modal';
+import { ScoutPanel } from './ScoutPanel';
 
 export function NewRunModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
@@ -16,6 +17,13 @@ export function NewRunModal({ open, onClose }: { open: boolean; onClose: () => v
   const [autoEvaluate, setAutoEvaluate] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const applyPick = (pick: ScoutPick) => {
+    setDiscoverTopic(false);
+    setTask(pick.angle);
+    setPillar(pick.pillar);
+    setError(null);
+  };
 
   const submit = async () => {
     if (!discoverTopic && task.trim().length < 5) {
@@ -50,6 +58,7 @@ export function NewRunModal({ open, onClose }: { open: boolean; onClose: () => v
       title="Start a new AgentOS run"
       description="Runs execute asynchronously in the background. You can inspect live ReAct activity and leave the page safely."
       onClose={submitting ? () => undefined : onClose}
+      wide
     >
       <div className="stack" style={{ gap: 12 }}>
         {error && <div className="alert alert-danger">{error}</div>}
@@ -57,6 +66,7 @@ export function NewRunModal({ open, onClose }: { open: boolean; onClose: () => v
           <input type="checkbox" checked={discoverTopic} onChange={(e) => setDiscoverTopic(e.target.checked)} />
           Autonomously discover and rank the next topic
         </label>
+        <ScoutPanel onPick={applyPick} disabled={submitting} />
         <div className="field">
           <label className="field-label" htmlFor="run-task">Topic or research task</label>
           <textarea

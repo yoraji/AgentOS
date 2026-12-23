@@ -427,3 +427,36 @@ export interface PerformanceInsights {
   preferred_hooks: string[];
   notes: string[];
 }
+
+/** ContentScout (POST /api/v1/topics/scout). Sources and figures come from the Scout's tools, never the model. */
+export interface ScoutTrendSignal {
+  keyword: string;
+  source: string;
+  metric: string;
+  value: number;
+  captured_at: string;
+  url: string | null;
+}
+
+export interface ScoutPick {
+  proposal_id: string;
+  angle: string;
+  hook: string;
+  reason: string;
+  pillar: 'psychology_discipline' | 'ai_technology_future' | 'science_discoveries';
+  based_on: string;
+  source_kind: string;
+  source_urls: string[];
+  trend_signal: ScoutTrendSignal | null;
+  evidence_depth: number | null;
+}
+
+export interface ScoutResult {
+  picks: ScoutPick[];
+  status: string;
+  stop_reason: string | null;
+  iterations: number;
+  decision_mode: string;
+  candidates_seen: number;
+  notes: string[];
+}
