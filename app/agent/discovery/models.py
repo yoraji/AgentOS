@@ -190,7 +190,8 @@ class ClaimAssessment(BaseModel):
     question: int  # 0 is the topic itself
     relevance: Literal["answers", "partial", "rejected"]  # rejected: tagged once, then not confirmed for this question
     reason: str = ""
-    judged_by: Literal["review", "focused_check", "confirmation", "wording"] = "review"
+    # "scope": removed because the source is about a narrower subject than a definition question asks.
+    judged_by: Literal["review", "focused_check", "confirmation", "wording", "scope"] = "review"
 
 
 class ClaimRecord(BaseModel):

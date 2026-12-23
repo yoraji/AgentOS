@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from datetime import date
 
 from app.agent.discovery.models import DiscoveredItem, SourceAssessment, SourceKind
-from app.agent.reference_sources import _split_sentences, _topic_words, finding_strength, match_evergreen
+from app.agent.reference_sources import TOPIC_STOPWORDS, _split_sentences, _topic_words, finding_strength, match_evergreen
 
 # --------------------------------------------------------------------------- deduplication
 # A published version outranks a preprint of the same work.
@@ -109,6 +109,39 @@ _METHODS: list[tuple[str, float, str]] = [
     ("observational study", 0.55, r"longitudinal|cross-sectional|\bsurvey|cohort|correlation|participants"),
     ("review", 0.50, r"\b(?:this|we|literature|narrative) review"),
 ]
+
+
+# Words that describe the kind of overview, not a narrower subject ("a survey of", "challenges", "list of").
+_SCOPE_GENERIC = _topic_words(
+    "survey surveys review reviews overview introduction primer tutorial general modern recent trends progress state "
+    "challenges opportunities perspective perspectives future directions applications evaluation evaluating evaluations "
+    "benchmark benchmarks comprehensive systematic critical different types concepts fundamentals principles theory "
+    "beginners list history explained everything practice research study studies approaches methods taxonomy"
+)
+# "LLMs for Arabic", "hallucinations in finance", "machine learning in healthcare": the clause after the preposition.
+_QUALIFIER = re.compile(
+    r"\b(?:for|in|on|across|among|within)\s+(.+?)(?=\s*(?:[:;,.?!()/]|\band\b|\bwith\b|\bfor\b|\bin\b|\bvia\b|$))", re.I)
+
+
+def narrow_scope(item: DiscoveredItem, context: set[str]) -> list[str]:
+    """The words by which a source's title narrows the subject beyond what was asked; empty for a central source.
+
+    Live runs (23 Dec 2026): "what is an LLM" was answered with surveys of LLMs for Arabic, African languages and
+    Italian, and "what is machine learning" with the articles on quantum ML, federated learning and RLHF. Every topic
+    word was in their titles, so word overlap rated them as relevant as the main article. ``context`` holds the stems
+    of the task, the research questions and the subject's other names: a qualifier the person asked about is not
+    narrowing.
+    """
+    if item.kind == SourceKind.REFERENCE_WORK:
+        # "Attention (machine learning)" is the article on attention: the main title is the subject.
+        spans = [item.title.split("(")[0].split("/")[-1]]
+    elif item.is_academic:
+        spans = [m.group(1) for m in _QUALIFIER.finditer(item.title)]
+    else:
+        return []
+    words = [w for span in spans for w in re.findall(r"[a-z]{4,}", span.lower())]
+    return list(dict.fromkeys(w for w in words if w not in TOPIC_STOPWORDS and w[:5] not in context
+                              and w[:5] not in _SCOPE_GENERIC))
 
 
 def assess(item: DiscoveredItem, task: str, query: str, today: date | None = None) -> SourceAssessment:

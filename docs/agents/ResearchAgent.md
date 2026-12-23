@@ -10,6 +10,7 @@ Investigate a topic from several independent sources, notice what is still missi
 ## How a run works
 
 1. Claude calls `discover` with 2-4 research questions and up to 4 searches. Each search names a source, a query, a perspective (`evidence`, `critical`, `practical`, `human`) and the question it serves.
+   For a definition question with no encyclopedia search yet, `discover` adds one Wikipedia search itself (`[reference_first]` in the search log): papers assume a definition instead of stating it.
 2. Sources are searched in parallel. Records are normalized and merged with duplicates. `EvidenceJudge.screen` (one model call) judges which new records fit the topic and which questions they serve; the rest are dropped.
 3. `extract_evidence` quotes findings and limitations from up to 5 abstracts. `EvidenceJudge.review` (one model call) then judges what each claim answers, whether its result speaks for or against the topic, and which claims from different sources agree or contradict. Sources with opposite results on the topic are always linked as contradicting. It names existing claims only, so it cannot add evidence, and a claim keeps its first verdict.
 4. Every observation starts with `RESEARCH STATUS`: which claims answer which question, agreement, gaps and useful next steps. The prompt shows only the newest status; the saved trace keeps all of them.
@@ -25,11 +26,15 @@ Without a model (test suite only, `ALLOW_OFFLINE_FALLBACK=true`), `ResearchOffli
 | Source | Record kind | Can support a claim? |
 |---|---|---|
 | OpenAlex, Crossref, Semantic Scholar | `peer_reviewed`, `preprint` or `scholarly_other`, as the index states it | Yes |
-| arXiv | `preprint` | Yes |
+| `openalex_cited` | as OpenAlex; the most-cited works with every keyword in title or abstract (at least 50 citations) | Yes |
+| arXiv | `preprint`; every keyword must appear in the title or abstract | Yes |
+| Wikipedia, MediaWiki textbooks | `reference_work` (secondary source) | Yes |
 | GitHub | `implementation` | No, `CONTEXT` node |
 | Hacker News | `discussion` | No, `CONTEXT` node |
 
 To add a source, write an async `search(query, limit) -> list[DiscoveredItem]` in `discovery/sources.py` and register it in `default_registry`. List it in `discovery/planning.py` if the planner should suggest it.
+
+**Narrow sources (definition tasks only).** For "what is X", a source whose title narrows the subject with words the person did not ask about ("LLMs *for Arabic*", "*Quantum* machine learning", "Attention *(machine learning)*") is ranked lower (×0.6), marked `NARROW (...)` in what the agent sees, and its claims never answer the topic or a definition question; they still answer the sub-questions they fit (judged by `scope` in the evidence record). Words from the task, the questions and the subject's other names are never narrowing. For "does X do Y", the topic confirmation judges the study's setting instead. The planner suggests `openalex_cited` for surveys, reviews and well-known limits.
 
 Every new DOI is checked against Crossref's retraction data (which includes Retraction Watch), and retracted papers are dropped. If that check fails, the papers stay and `retraction_unchecked` in the discovery report names them. arXiv-only papers have no Crossref record, so only their title is checked.
 

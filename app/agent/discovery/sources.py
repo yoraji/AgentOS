@@ -110,6 +110,12 @@ def arxiv_item(paper: dict[str, Any]) -> DiscoveredItem:
     )
 
 
+async def search_cited_openalex_source(query: str, limit: int) -> list[DiscoveredItem]:
+    from app.agent.topic_signals import search_cited_works
+
+    return [openalex_item(w) for w in await search_cited_works(query, limit)]
+
+
 async def search_openalex_source(query: str, limit: int) -> list[DiscoveredItem]:
     return [openalex_item(w) for w in await reference_sources.query_openalex(query, None, limit)]
 
@@ -438,6 +444,12 @@ def default_registry(settings: Settings) -> SourceRegistry:
     registry = SourceRegistry()
     for source in (
         DiscoverySource("openalex", "all scholarly fields, citations", search_openalex_source, ("evidence", "critical", "human", "practical")),
+        DiscoverySource(
+            "openalex_cited",
+            "the most-cited works containing every keyword: foundational papers and major surveys; best for what a "
+            "field is, how it works and its well-known limits (2-4 keywords, e.g. 'large language model survey')",
+            search_cited_openalex_source, ("evidence", "critical"),
+        ),
         DiscoverySource("crossref", "DOI-registered publications, all fields", search_crossref_source, ("evidence", "critical", "practical")),
         DiscoverySource(
             "semantic_scholar",

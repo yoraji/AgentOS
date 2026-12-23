@@ -337,16 +337,19 @@ class QueryPlanner:
             add("direct", [*subject[:2], *own[:1]], order[question.perspective], "the subject with the question's focus")
         elif kind == "definition":
             add("direct", subject, reference, "an encyclopedia or textbook states what the subject is")
-            add("source_type", [*subject, "survey"], scholarly, "a survey or introduction defines a field")
+            add("source_type", [*subject, "survey"], ("openalex_cited", *scholarly),
+                "the field's most-cited survey defines it")
         elif kind == "limitation":
             add("direct", [*subject, *own[:1], "limitations"], order["critical"], "the subject's known limits")
-            add("source_type", [*subject, "challenges", "review"], order["critical"], "a review collects the known limits")
+            add("source_type", [*subject, "challenges", "review"], ("openalex_cited", *order["critical"]),
+                "a well-cited review collects the known limits")
         elif kind in ("mechanism", "taxonomy"):
             add("direct", [*subject, *own[:2]], reference, "the subject with the question's focus")
-            add("source_type", [*subject, "tutorial" if kind == "mechanism" else "overview"], (*_REFERENCE_FIRST[::-1], *scholarly),
+            add("source_type", [*subject, "tutorial" if kind == "mechanism" else "overview"],
+                (*_REFERENCE_FIRST[::-1], "openalex_cited", *scholarly),
                 "a textbook or tutorial explains how it works")
         elif answer_type(session.task) == "definition" and question.perspective == "evidence":
-            add("direct", [*subject, *own[:1], "survey"], scholarly, "foundational overviews define a field")
+            add("direct", [*subject, *own[:1], "survey"], ("openalex_cited", *scholarly), "foundational overviews define a field")
         else:
             add("direct", [*subject, *own[:3]], order[question.perspective], "the subject with the question's focus")
         if domain is not None:

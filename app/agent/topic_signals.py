@@ -335,6 +335,26 @@ async def search_recent_works(
     return works
 
 
+async def search_cited_works(query: str, limit: int = 6, min_citations: int = 50) -> list[dict[str, Any]]:
+    """The most-cited works with every keyword in their title or abstract: foundational papers and major surveys.
+
+    A relevance search ranks a narrow survey ("LLMs for Arabic") level with the field's main survey; sorting by
+    citations brings up "A Survey of Large Language Models" (cited 9,656 times), which no search of 23 Dec 2026 found.
+    """
+    terms = filter_terms(query, 6)
+    if not terms:
+        return []
+    params = {
+        "per-page": limit, "sort": "cited_by_count:desc",
+        "filter": f"title_and_abstract.search:{terms},has_abstract:true,is_retracted:false,cited_by_count:>{min_citations - 1}",
+    }
+    await pace("openalex", OPENALEX_INTERVAL_SECONDS)
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        response = await get_with_retry(client, OPENALEX_API, params=params, headers=openalex_headers())
+        response.raise_for_status()
+        return [w for w in (_normalize_work(r) for r in response.json().get("results", [])) if w]
+
+
 TERM_ALIASES = {"llm": ("llm", "large language model"), "llms": ("llm", "large language model")}
 
 

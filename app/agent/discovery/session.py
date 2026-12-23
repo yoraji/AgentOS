@@ -9,7 +9,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from app.agent.discovery.analysis import assess, independent_groups, is_same_work, merge_works, possible_conflict
+from app.agent.discovery.analysis import (
+    assess, independent_groups, is_same_work, merge_works, narrow_scope, possible_conflict,
+)
+from app.agent.discovery.domains import match_domain
 from app.agent.discovery.judge import FIT_RELEVANCE, ClaimRelation, EvidenceJudge
 from app.agent.discovery.models import (
     ClaimAssessment,
@@ -63,6 +66,7 @@ logger = logging.getLogger(__name__)
 MAX_SEARCHES = 12  # Per research run, whatever the iteration budget.
 MIN_RELEVANCE = 0.45
 MIN_ABSTRACT_CHARS = 80
+NARROW_RANK = 0.6  # A narrower source still serves its own sub-question, so it is ranked lower, not dropped.
 
 
 class DiscoverArgs(BaseModel):
@@ -176,15 +180,52 @@ class DiscoverySession:
     def known(self, item: DiscoveredItem) -> DiscoveredItem | None:
         return next((k for k in self.pool.values() if is_same_work(k, item)), None)
 
+    def scope_context(self) -> set[str]:
+        """Stems of everything the person asked about: the task, the questions and the subject's other names."""
+        domain = match_domain(self.task)
+        text = " ".join([self.task, *(q.text for q in self.questions), *(domain.synonyms if domain else ())])
+        return _topic_words(text)
+
+    def narrow(self, item: DiscoveredItem) -> list[str]:
+        """Only for "what is X": there a sub-topic is not the subject. For "does X do Y" every study has a population
+        or setting ("in adults"), and the topic check already judges whether it is the one asked about."""
+        if answer_type(self.task) != "definition":
+            return []
+        return narrow_scope(item, self.scope_context())
+
     def rank(self, item: DiscoveredItem) -> float:
         a = self.assessments[item.reference_id]
-        return a.relevance * a.quality
+        return a.relevance * a.quality * (NARROW_RANK if self.narrow(item) else 1.0)
 
     def main_paper_rank(self, item: DiscoveredItem) -> tuple[bool, float]:
         """For choosing the main paper when the agent names none: one that is directly about the topic, and an overview
         before a narrow study of equal quality."""
         a = self.assessments[item.reference_id]
-        return a.relevance >= FIT_RELEVANCE["direct"], a.quality + (0.15 if "review" in a.methodology else 0.0)
+        return (a.relevance >= FIT_RELEVANCE["direct"] and not self.narrow(item),
+                a.quality + (0.15 if "review" in a.methodology else 0.0))
+
+    def broad_questions(self) -> set[int]:
+        """The topic itself (0) and its definition questions: only a source about the whole subject answers these."""
+        return {0} | {n for n, q in enumerate(self.questions, 1) if (q.kind or question_kind(q, self.task)) == "definition"}
+
+    def limit_narrow_answers(self) -> None:
+        """A source about a narrower subject keeps its answers to specific questions, never to the topic or definition.
+
+        "The work identifies 42 supported African languages" was counted as answering "What is an LLM?" (23 Dec 2026).
+        """
+        broad = self.broad_questions()
+        for label, found in self.answers.items():
+            if not found & broad:
+                continue
+            item = self.pool.get(self.resolve(label.rpartition("#")[0]))
+            words = self.narrow(item) if item is not None else []
+            if not words:
+                continue
+            for number in found & broad:
+                self.judgements[(label, number)] = (
+                    "rejected", f"from a source about a narrower subject ({', '.join(words[:3])}); it cannot define or "
+                                "answer the whole topic", "scope")
+            found -= broad
 
     def labels_answering(self, question: int | None = None) -> list[str]:
         """Labels of extracted claims that answer this question, or any question."""
@@ -358,7 +399,11 @@ class DiscoveryToolkit:
         return session
 
     async def review(self, session: DiscoverySession) -> None:
-        """Bring the evidence review up to date with the extracted claims."""
+        """Bring the evidence review up to date; the scope rule applies after every step that can add an answer."""
+        await self._review(session)
+        session.limit_narrow_answers()
+
+    async def _review(self, session: DiscoverySession) -> None:
         if not session.questions:
             session.set_questions(self.planner.default_questions(session.task))
         claims = session.labelled_claims()
@@ -653,8 +698,10 @@ class DiscoveryToolkit:
         detail = item.kind.value
         if item.is_academic:
             detail += f", {a.methodology}" + ("" if len(item.abstract) >= MIN_ABSTRACT_CHARS else ", no abstract")
+        narrow = session.narrow(item)
+        scope = f" NARROW ({', '.join(narrow[:3])}): not for the definition" if narrow else ""
         return (f"- [{item.reference_id}] {item.title[:85]} ({item.published[:4] or 'undated'}; {detail}) "
-                f"{a.relevance:.2f}/{a.quality:.2f} Q{','.join(map(str, item.questions))}")
+                f"{a.relevance:.2f}/{a.quality:.2f} Q{','.join(map(str, item.questions))}{scope}")
 
     async def extract_evidence(self, args: dict[str, Any], state: ReActState) -> dict[str, Any]:
         session = self.session(state)

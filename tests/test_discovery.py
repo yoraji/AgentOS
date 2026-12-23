@@ -14,9 +14,9 @@ import pytest
 from app.agent.discovery import sources as src
 from app.agent.discovery.analysis import assess, independent_groups, is_same_work, merge_works, possible_conflict, same_author
 from app.agent.discovery.judge import FocusVerdict, EvidenceReview, ScreenResponse
-from app.agent.discovery.models import DiscoveredItem, ResearchQuestion, SearchSpec, SourceKind
+from app.agent.discovery.models import DiscoveredItem, ResearchQuestion, SearchSpec, SourceAssessment, SourceKind
 from app.agent.discovery.planning import QueryPlanner, is_redundant, topic_pillar
-from app.agent.discovery.session import MAX_SEARCHES, DiscoveryToolkit
+from app.agent.discovery.session import MAX_SEARCHES, DiscoverySession, DiscoveryToolkit
 from app.agent.discovery.sources import (
     DiscoveryExecutor,
     DiscoverySource,
@@ -201,9 +201,9 @@ def test_github_and_hackernews_adapters_return_context_only():
     assert not gh.is_academic and not hn.is_academic
 
 
-def test_default_registry_has_the_ten_sources():
+def test_default_registry_has_the_eleven_sources():
     assert default_registry(Settings()).names() == [
-        "openalex", "crossref", "semantic_scholar", "arxiv", "github", "hackernews",
+        "openalex", "openalex_cited", "crossref", "semantic_scholar", "arxiv", "github", "hackernews",
         "wikipedia", "mediawiki", "huggingface", "huggingface_models",
     ]
 
@@ -860,3 +860,110 @@ def test_open_questions_get_a_focused_check(tmp_path):
     assert answered.get("2") == ["doi:mgcl#1"] and "doi:mgcl#1" not in answered.get("0", [])
     decision = result.discovery["decision"]
     assert decision["state"] in ("complete", "partially_complete", "saturated") and result.discovery["audit"]["checks_run"]
+
+
+# --------------------------------------------------------------------------- narrow sources (live runs, 23 Dec 2026)
+def _scope_session(task, questions):
+    session = DiscoverySession(task=task)
+    session.set_questions([ResearchQuestion(**q) for q in questions])
+    return session
+
+
+LLM_QUESTIONS = [
+    {"text": "What is a Large Language Model and how is it defined?", "perspective": "evidence", "kind": "definition"},
+    {"text": "What are the main types or architectures of LLMs?", "perspective": "evidence", "kind": "taxonomy"},
+]
+
+
+@pytest.mark.parametrize("title,kind,narrow", [
+    ("A Survey of Large Language Models for Arabic Language and its Dialects", SourceKind.PREPRINT, ["arabic"]),
+    ("The State of Large Language Models for African Languages: Progress and Challenges", SourceKind.PREPRINT, ["african"]),
+    ("Challenging the Abilities of Large Language Models in Italian: a Community Initiative", SourceKind.PREPRINT, ["italian"]),
+    ("Opportunities and Challenges of Large Language Models for Low-Resource Languages", SourceKind.PREPRINT, ["resource"]),
+    ("Survey of different Large Language Model Architectures: Trends, Benchmarks, and Challenges", SourceKind.PREPRINT, []),
+    ("A Systematic Survey and Critical Review on Evaluating Large Language Models: Challenges", SourceKind.PREPRINT, []),
+    ("A Survey of Large Language Models", SourceKind.PEER_REVIEWED, []),
+    ("Large language model", SourceKind.REFERENCE_WORK, []),
+    ("List of large language models", SourceKind.REFERENCE_WORK, []),
+    ("Reasoning model", SourceKind.REFERENCE_WORK, ["reasoning"]),
+])
+def test_narrow_sources_are_recognised_by_how_their_title_narrows_the_subject(title, kind, narrow):
+    session = _scope_session("What is an LLM?", LLM_QUESTIONS)
+    assert session.narrow(item(title=title, kind=kind)) == narrow
+
+
+@pytest.mark.parametrize("title,narrow", [
+    ("Machine learning", []),
+    ("Quantum machine learning", ["quantum"]),
+    ("Attention (machine learning)", ["attention"]),
+    ("Neural network (machine learning)", ["neural", "network"]),
+    ("Federated learning", ["federated"]),
+    ("Reinforcement learning from human feedback", ["reinforcement", "human", "feedback"]),
+])
+def test_narrow_reference_articles(title, narrow):
+    session = _scope_session("What is machine learning?", [
+        {"text": "What is the formal definition of machine learning?", "perspective": "evidence", "kind": "definition"}])
+    assert session.narrow(item(title=title, kind=SourceKind.REFERENCE_WORK)) == narrow
+
+
+def test_a_qualifier_the_person_asked_about_is_not_narrow():
+    session = _scope_session("How are large language models used for Arabic?", [
+        {"text": "How well do large language models handle Arabic dialects?", "perspective": "evidence"}])
+    assert session.narrow(item(title="A Survey of Large Language Models for Arabic Language and its Dialects",
+                               kind=SourceKind.PREPRINT)) == []
+
+
+def test_scope_applies_only_to_definition_tasks():
+    session = _scope_session("Does caffeine improve reaction time?", [
+        {"text": "Does caffeine shorten reaction time in adults?", "perspective": "evidence"}])
+    assert session.narrow(item(title="Caffeine and reaction time in older adults", kind=SourceKind.PEER_REVIEWED)) == []
+
+
+def test_a_narrow_source_answers_its_sub_question_but_never_the_topic_or_definition():
+    session = _scope_session("What is an LLM?", LLM_QUESTIONS)
+    african = item("arxiv:2506.02280", title="The State of Large Language Models for African Languages", kind=SourceKind.PREPRINT)
+    main = item("wiki:en.wikipedia.org:73248112", title="Large language model", kind=SourceKind.REFERENCE_WORK)
+    session.pool = {african.reference_id: african, main.reference_id: main}
+    session.answers = {"arxiv:2506.02280#1": {0, 1, 2}, "wiki:en.wikipedia.org:73248112#1": {0, 1}}
+    session.limit_narrow_answers()
+    assert session.answers == {"arxiv:2506.02280#1": {2}, "wiki:en.wikipedia.org:73248112#1": {0, 1}}
+    relevance, why, by = session.judgements[("arxiv:2506.02280#1", 0)]
+    assert (relevance, by) == ("rejected", "scope") and "african" in why
+
+
+def test_narrow_sources_rank_below_central_ones_and_are_labelled(tmp_path):
+    session = _scope_session("What is an LLM?", LLM_QUESTIONS)
+    narrow = item("arxiv:1", title="A Survey of Large Language Models for Arabic Language", kind=SourceKind.PREPRINT)
+    broad = item("arxiv:2", title="A Survey of Large Language Models", kind=SourceKind.PREPRINT)
+    for x in (narrow, broad):
+        session.assessments[x.reference_id] = SourceAssessment(relevance=0.9, quality=0.6, credibility=0.5,
+                                                               methodology="review", evidence_strength=0.5)
+    assert session.rank(broad) > session.rank(narrow)
+    assert "NARROW (arabic)" in DiscoveryToolkit._line(session, narrow) and "NARROW" not in DiscoveryToolkit._line(session, broad)
+
+
+def test_overview_strategies_try_the_most_cited_works_first(tmp_path):
+    session = _scope_session("What is an LLM?", LLM_QUESTIONS + [
+        {"text": "What are the main limitations of large language models?", "perspective": "critical"}])
+    planner = toolkit(tmp_path, registry(openalex=returns())).planner
+    for number in range(1, len(session.questions) + 1):
+        strategies = {s.name: s for s in planner.strategies(session, number)}
+        kind = session.questions[number - 1].kind
+        if kind == "definition":
+            assert strategies["direct"].sources[0] == "wikipedia"  # The encyclopedia still comes first.
+        assert strategies["source_type"].sources[:2] in (("openalex_cited", "arxiv"), ("openalex_cited", "semantic_scholar"),
+                                                         ("mediawiki", "wikipedia")), (kind, strategies["source_type"].sources)
+        assert "openalex_cited" in strategies["source_type"].sources
+
+
+def test_most_cited_search_sorts_by_citations_and_needs_every_keyword():
+    from app.agent.topic_signals import search_cited_works
+
+    def handler(request):
+        params = request.url.params
+        assert params["sort"] == "cited_by_count:desc"
+        assert "title_and_abstract.search:large language model survey" in params["filter"]
+        assert "cited_by_count:>49" in params["filter"]
+        return httpx.Response(200, json={"results": []})
+    with mock_http(handler):
+        assert asyncio.run(search_cited_works("large language model survey")) == []
