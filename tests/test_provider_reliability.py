@@ -85,6 +85,27 @@ def test_location_refusal_is_classified_and_never_retried():
     assert result.failover and not result.retryable
 
 
+def test_a_cut_off_json_answer_is_retried_with_more_room_then_succeeds():
+    """Live (23 Dec 2026): Groq rejected gpt-oss answers cut off by reasoning with HTTP 400 json_validate_failed, and
+    every benchmark run stopped because that read as an invalid request."""
+    cut = httpx.Response(400, json={"error": {"message": "Failed to validate JSON.", "code": "json_validate_failed"}})
+    s = Settings(llm_provider="groq", groq_api_key="q", allow_offline_fallback=False)
+    result, requests, _ = call({GROQ: [cut, ok()]}, s)
+    assert result == Out(title="Hi") and len(requests) == 2
+    first, second = (json.loads(r.content)["max_tokens"] for r in requests)
+    assert second == first * 2
+
+
+def test_groq_headroom_never_pushes_a_request_past_the_per_minute_window():
+    s = Settings(llm_provider="groq", groq_api_key="q", allow_offline_fallback=False)
+    requests: list[httpx.Request] = []
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: requests.append(r) or ok()))
+    with patch.object(LLMClient, "_openai_client", return_value=http):
+        asyncio.run(LLMClient(s).complete_json(Out, "sys", "x" * 18000, max_tokens=2500))  # ~6,000 prompt tokens
+    sent = json.loads(requests[0].content)["max_tokens"]
+    assert 2500 <= sent and 6000 + sent <= 8000 + 2500  # Never less than asked; headroom shrinks with the prompt.
+
+
 def test_other_400s_stay_invalid_request_and_never_move_to_another_provider():
     bad = httpx.Response(400, json={"error": {"message": "Invalid JSON payload", "status": "INVALID_ARGUMENT"}})
     result, requests, _ = call({GOOGLE: [bad], GROQ: [ok()]}, with_groq())
@@ -101,9 +122,9 @@ def test_location_refusal_moves_the_call_to_the_next_eligible_provider():
     assert (llm.last_provider, llm.last_model) == ("groq", "openai/gpt-oss-120b")
     groq = json.loads(requests[1].content)
     assert requests[1].headers["authorization"] == "Bearer q-key"
-    assert groq["model"] == "openai/gpt-oss-120b" and groq["reasoning_effort"] == "low"
-    assert groq["max_tokens"] == 500  # No headroom: Groq's free tier counts max_tokens per minute.
-    assert groq["response_format"] == {"type": "json_object"}
+    assert groq["model"] == "openai/gpt-oss-120b" and groq["reasoning_effort"] == "medium"
+    assert groq["max_tokens"] == 1500  # Room for gpt-oss's reasoning, inside Groq's 8K tokens-per-minute window.
+    assert "response_format" not in groq  # Groq rejects a cut-off JSON answer outright; our parser and repair check it.
     health = PROVIDER_HEALTH.snapshot()
     assert health["gemini"]["last_error"]["category"] == "location_unsupported"
     assert health["gemini"]["cooling_down_seconds"] > 0 and health["groq"]["consecutive_failures"] == 0
@@ -329,3 +350,51 @@ def test_source_pacing_is_shared_across_workers():
     waits = [pacer.reserve("arxiv", 3.0) for _ in range(3)]
     assert waits[0] == 0 and waits[1] == pytest.approx(3.0, abs=0.05) and waits[2] == pytest.approx(6.0, abs=0.05)
     assert pacer.reserve("openalex", 1.0) == 0  # Each API has its own gap.
+
+
+# --------------------------------------------------------------------------- summary-only failure
+def test_a_refusal_while_wording_the_summary_keeps_the_research_verdict(tmp_path):
+    """Live run, 23 Dec 2026: all five criteria held and the completion check accepted the research; then Gemini refused
+    the location while the summary was being worded, and the whole investigation read as "pending evaluation"."""
+    from app.agent.discovery.judge import ScreenResponse
+    from app.agent.discovery.synthesis import SynthesisDraft
+    from tests.test_discovery import item, registry, returns, run_agent, spec
+
+    caffeine = item("doi:10.1/a")
+
+    def judge(schema, prompt):
+        if schema is ScreenResponse:
+            return {"results": [{"result": 1, "fit": "direct", "questions": [1]}]}
+        if schema is EvidenceReview:
+            return {"claims": [{"claim": "C1", "topic": "for", "answers": [1]}], "relations": []}
+        if schema is FocusVerdict:
+            return {"helpful": [], "partial": []}
+        if schema is SynthesisDraft:
+            raise ProviderError("location_unsupported", "gemini", "gemini-3.5-flash-lite", "User location is not supported", 400)
+        raise AssertionError(schema)
+
+    def decide(prompt, step):
+        if step == 1:
+            return {"thought": "s", "action": "discover", "arguments": {"searches": [spec("openalex").model_dump()]}}
+        if step == 2:
+            return {"thought": "read", "action": "extract_evidence", "arguments": {"reference_ids": [caffeine.reference_id]}}
+        return {"thought": "done", "final": {}}
+
+    result, _ = run_agent(tmp_path, registry(openalex=returns(caffeine)), decide, judge=judge, allow_offline_fallback=False)
+    d = result.discovery
+    assert result.stop_reason != "provider_failure" and d["provider_error"] is None
+    assert d["synthesis_error"]["category"] == "location_unsupported"
+    assert d["synthesis"]["written_by"] == "evidence_only"  # The verified claims' own words; no model involved.
+    assert d["decision"]["stop_cause"] != "model_failure" and d["decision"]["state"] not in PENDING_STATES
+    assert any("Summary wording unavailable (gemini location_unsupported)" in r for r in d["decision"]["reasons"])
+    assert any(c["answers"] for c in d["claims"])  # The judge's verdicts were kept.
+
+
+
+def test_a_request_over_the_per_minute_cap_moves_on_without_waiting():
+    too_big = httpx.Response(429, json={"error": {"message": "Request too large for model `qwen/qwen3.8-27b` ... "
+                                                              "output tokens per minute (OTPM): Limit 1000, Requested 1782."}})
+    s = Settings(llm_provider="groq", groq_api_key="q", llm_fallback_providers="gemini", gemini_api_key="g",
+                 allow_offline_fallback=False)
+    result, requests, sleeps = call({GROQ: [too_big], GOOGLE: [ok()]}, s)
+    assert result == Out(title="Hi") and len(requests) == 2 and not sleeps

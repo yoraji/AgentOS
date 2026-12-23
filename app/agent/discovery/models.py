@@ -254,6 +254,9 @@ class DiscoveryReport(BaseModel):
     rejected_results: list[dict] = Field(default_factory=list)
     # Set when the model provider failed mid-run: category, HTTP status, provider message (redacted), latency.
     provider_error: dict | None = None
+    # The provider failed only while the summary was being worded, after every judgement had been made. The research
+    # verdict stands; the direct answer quotes the verified claims instead of model wording.
+    synthesis_error: dict | None = None
     # Added after the run by ResearchAgent: the synthesis, the independent audit and the controller's decision.
     synthesis: dict | None = None
     audit: dict | None = None

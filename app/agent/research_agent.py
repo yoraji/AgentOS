@@ -903,11 +903,25 @@ class ResearchAgent:
                         f"Research found no usable evidence for {state.task!r}: {exc}."
                         + (f" Last tool error: {errors[-1]}" if errors else "")
                     ) from exc
+                synthesis_error: dict[str, Any] | None = None
                 try:
                     concluded = await self._conclude(state.task, report, brief.confidence, state.stop_reason)
                 except ProviderError as exc:
-                    provider_error = provider_failed(exc)
+                    if provider_error is not None:
+                        raise  # Unreachable: after a provider failure _conclude makes no model call.
+                    # Only the summary's wording failed. Every claim had been judged and the completion check had run
+                    # (live, 23 Dec 2026: all five criteria held, then a location refusal hit the summary and the
+                    # whole investigation read as "pending evaluation"). The verdict stands; the summary quotes the
+                    # verified claims, and the failure is recorded and shown, never hidden.
+                    synthesis_error = exc.details()
+                    self.discovery.model_failed = True
+                    self.discovery._emit("agent.provider_failed", {"stage": "synthesis", **synthesis_error})
                     concluded = await self._conclude(state.task, report, brief.confidence, state.stop_reason)
+                    decision = dict(concluded.decision or {})
+                    decision["reasons"] = [*decision.get("reasons", []),
+                                           f"Summary wording unavailable ({synthesis_error['provider']} "
+                                           f"{synthesis_error['category']}): the direct answer quotes the verified claims."]
+                    concluded = concluded.model_copy(update={"synthesis_error": synthesis_error, "decision": decision})
                 report = concluded
                 if provider_error is not None:
                     report = report.model_copy(update={"provider_error": provider_error})

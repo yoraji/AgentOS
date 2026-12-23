@@ -32,7 +32,9 @@ class Settings(BaseSettings):
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_model: str = "openai/gpt-oss-120b"
     # "low" keeps gpt-oss reasoning inside the free tier's per-minute token limit; "" sends no setting.
-    groq_reasoning_effort: str = "low"
+    # "low" made gpt-oss end its turn inside the reasoning with no answer (live, 23 Dec 2026: 4 of 4 tries on the
+    # first ReAct step); "medium" answered 2 of 2.
+    groq_reasoning_effort: str = "medium"
     # OpenRouter (free models, OpenAI-compatible): https://openrouter.ai/keys
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"

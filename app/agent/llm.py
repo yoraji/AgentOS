@@ -75,6 +75,7 @@ def _extract_json_text(raw: str) -> str:
     return text
 
 
+GROQ_TOKENS_PER_MINUTE = 8000  # Every free Groq chat model (read from x-ratelimit-limit-tokens, 23 Dec 2026).
 GEMINI_MIN_RETRIES = 4  # The free tier is often briefly overloaded (503); with the waits below this covers ~45 s.
 MAX_RATE_LIMIT_WAIT_SECONDS = 65.0  # Free tiers count requests per minute, so one full window is enough.
 
@@ -185,8 +186,16 @@ def _http_category(response: httpx.Response) -> ProviderErrorCategory:
         return "location_unsupported"
     if code == 413:
         return "request_too_large"
+    if code == 400 and "json_validate_failed" in response.text:
+        # Groq checks JSON mode on its side. Live (23 Dec 2026): gpt-oss spent its token budget on reasoning and the
+        # answer was cut off. That is a bad answer, not a bad request: retry with more room, or try the next provider.
+        return "malformed_response"
     if code in (401, 403) or (code == 400 and "API key not valid" in response.text):
         return "authentication"
+    if code == 429 and "Request too large" in response.text:
+        # Groq: one request asks for more than the per-minute cap (live: qwen's 1,000 output tokens a minute). Waiting
+        # never helps, so move on to the next provider at once.
+        return "request_too_large"
     if code == 429:
         return "quota_exhausted" if re.search(r"PerDay|per day", response.text) else "rate_limit"
     if code in (408, 409) or code >= 500:
@@ -458,17 +467,24 @@ class LLMClient:
         provider = provider or self.provider
         retries, backoff_base = s.llm_max_retries, 0.5
         extra: dict[str, Any] = {}
+        json_mode = True
         if provider == "gemini":
             retries, backoff_base = max(retries, GEMINI_MIN_RETRIES), 3.0
             base_url, api_key, model = s.gemini_base_url, s.gemini_api_key, s.gemini_model
             # Thinking shares the max_tokens budget; leave headroom above the caller's output cap.
             max_tokens = max(max_tokens * 4, 8000)
         elif provider == "groq":
-            # Groq's free tier counts max_tokens against an 8K tokens-per-minute limit, so no extra headroom here;
-            # low reasoning effort keeps gpt-oss's reasoning from using up the answer's tokens.
+            # gpt-oss reasons before it answers, and the reasoning shares max_tokens: without headroom long answers were
+            # cut off (json_validate_failed). Groq's free tier also counts prompt + max_tokens against 8,000 tokens a
+            # minute, so the headroom is capped to keep one request inside that window.
             base_url, api_key, model = s.groq_base_url, s.groq_api_key, s.groq_model
+            prompt_tokens = (len(system_prompt) + len(user_prompt)) // 3
+            max_tokens = max(max_tokens, min(max_tokens + 1000, GROQ_TOKENS_PER_MINUTE - 400 - prompt_tokens))
             if s.groq_reasoning_effort:
                 extra["reasoning_effort"] = s.groq_reasoning_effort
+            # No JSON mode: Groq validates it on its side and rejects the whole answer with HTTP 400 (live benchmark,
+            # 23 Dec 2026, octopus case), with no repair possible. Our own parser and one-shot repair do the check.
+            json_mode = False
         elif provider == "openrouter":
             base_url, api_key, model = s.openrouter_base_url, s.openrouter_api_key, s.openrouter_model
             max_tokens = max(max_tokens * 2, 4000)  # Free routes may pick a reasoning model.
@@ -476,7 +492,7 @@ class LLMClient:
             base_url, api_key, model = s.openai_base_url, s.openai_api_key, s.openai_model
         payload = {
             "model": model,
-            "response_format": {"type": "json_object"},
+            **({"response_format": {"type": "json_object"}} if json_mode else {}),
             "temperature": temperature,
             "max_tokens": max_tokens,
             "messages": [
@@ -517,6 +533,9 @@ class LLMClient:
                     if category == "authentication":
                         raise _sign_in_error(provider, model, response.status_code) from fail(category, message, attempt, response.status_code)
                     error = fail(category, message, attempt, response.status_code)
+                    if category == "malformed_response" and response.status_code == 400:
+                        # The answer was cut off inside the provider's JSON check: give the next attempt more room.
+                        payload["max_tokens"] = int(payload["max_tokens"]) * 2
                     if error.retryable and not last:
                         delay = _retry_delay(response, attempt, backoff_base)
                         if delay is None:  # A daily quota: waiting cannot help.
