@@ -6,17 +6,18 @@ No network and no real model: discovery and the evidence check are patched, and 
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from app.agent import content_scout
-from app.agent.content_scout import ContentScout, hook_words, known_numbers
+from app.agent.content_scout import ContentScout, _numbers, hook_words, known_numbers, timing, title_words_only
 from app.agent.llm import LLMClient, LLMFailureError, ProviderError
 from app.agent.react.state import ReActDecision, ReActState
 from app.agent.topic_signals import EvidenceProbe
 from app.config import Settings
-from app.schemas import ContentPillar, TopicCandidate, TrendSignal
+from app.schemas import ContentPillar, ScoutPick, TopicCandidate, TrendSignal
 
 AI = ContentPillar.AI_TECHNOLOGY_FUTURE
 WIKI = TrendSignal(keyword="Signs of AI writing", source="wikipedia_pageviews", metric="growth_pct_7d", value=317.0,
@@ -64,8 +65,10 @@ def propose(cid: str, angle: str, hook: str, reason: str = "", research_query: s
 def test_offline_policy_gathers_and_proposes_sourced_angles(tmp_path):
     result = run(scout(tmp_path))
     assert result.decision_mode == "offline_policy" and result.status == "awaiting_human_choice"
-    assert [p.based_on for p in result.picks] == [c.topic for c in candidates()]
-    assert result.picks[0].source_urls == [WIKI.url] and result.picks[0].trend_signal == WIKI
+    trend, paper = candidates()
+    # The rising topic has only its article title as keywords; without a model it is skipped, not proposed.
+    assert [p.based_on for p in result.picks] == [paper.topic]
+    assert result.picks[0].source_urls == paper.source_urls
     assert all(5 <= hook_words(p.hook) <= 12 for p in result.picks)
     assert all(p.evidence_depth == 300 for p in result.picks)
 
@@ -165,9 +168,43 @@ def test_known_numbers_are_the_tool_figures_only():
     assert {"2023", "41", "9542"} <= known_numbers(paper)
 
 
+def test_ids_names_and_the_score_scale_are_not_invented_numbers():
+    trend, _ = candidates()
+    trend.assessment = SimpleNamespace(audience_score=6.59)
+    allowed = known_numbers(trend)
+    # The exact reason Gemini wrote in the live run of 23 Dec 2026, refused twice for "1" (from T1) and "10".
+    reason = "T1 is an established curriculum topic with 1200 cited works and an audience estimate of 6.59/10."
+    assert _numbers(reason) - allowed == set()
+    assert _numbers("GPT4 on H100 chips, P2 and T12") == set()
+    assert _numbers("up 317% and 41.5 times") == {"317", "41.5"}
+
+
+def test_timing_says_why_now_in_plain_words():
+    trend, paper = candidates()
+    assert timing(trend).startswith("RISING NOW: Wikipedia reading of") and "up 317% this week" in timing(trend)
+    assert timing(paper).startswith("new research")
+    evergreen = paper.model_copy(update={"source_kind": "established_curriculum"})
+    assert timing(evergreen).startswith("evergreen")
+
+
+def test_finishing_without_a_rising_topic_is_questioned_once(tmp_path):
+    s = scout(tmp_path)
+    trend, paper = candidates()
+    state = ReActState(agent_name="ContentScout", task="t")
+    state.artifacts["pool"] = {"T1": trend, "T2": paper}
+    state.artifacts["proposals"] = {
+        f"P{i}": ScoutPick(proposal_id=f"P{i}", angle=f"A paper angle number {i}", hook="Why does this paper matter so much",
+                           pillar=AI, based_on=paper.topic if i == 1 else f"other {i}", source_kind="scholarly_openalex")
+        for i in (1, 2, 3)
+    }
+    objection = asyncio.run(s.final_check(state, {"picks": ["P1"]}))
+    assert objection and "T1 (" in objection and "RISING NOW" in objection
+    assert asyncio.run(s.final_check(state, {"picks": ["P1"]})) is None  # Asked once; the agent may decline.
+
+
 def test_hook_words_count_words_not_punctuation():
-    assert hook_words("Your chatbot forgets more than you think…") == 7
-    assert hook_words("AI isn't magic — it's math.") == 5
+    assert hook_words("Your chatbot forgets more than you thinkâ€¦") == 7
+    assert hook_words("AI isn't magic â€” it's math.") == 5
 
 
 # --------------------------------------------------------------------------- the agent's environment
@@ -249,3 +286,22 @@ def test_arxiv_search_keeps_only_on_topic_recent_preprints_and_is_paced(tmp_path
     assert "Dovetail" not in summary  # Off topic: dropped even though arXiv returned it.
     assert summary.index("Detecting Hallucinations") < summary.index("Older hallucination")  # Newest first.
     assert "Finding: We detect LLM hallucinations with probes." in summary
+
+
+def test_a_rising_topic_needs_research_keywords_not_its_article_title(tmp_path):
+    s = scout(tmp_path)
+    trend, paper = candidates()
+    assert title_words_only("Signs of AI writing", trend) and title_words_only("AI writing signs", trend)
+    assert not title_words_only("AI-generated text detection", trend)
+    assert not title_words_only("AI writing detection", trend)  # Adds a research term.
+    assert not title_words_only("life-cycle emissions", paper)  # Only rising topics are checked.
+    state = ReActState(agent_name="ContentScout", task="t")
+    state.artifacts["pool"] = {"T1": trend}
+    args = {"candidate_id": "T1", "angle": "How to spot text written by AI", "hook": "This is how you spot AI writing",
+            "reason": "", "research_query": "Signs of AI writing"}
+    with patch.object(content_scout, "evidence_probe", AsyncMock(return_value=EvidenceProbe(86, []))):
+        with pytest.raises(ValueError, match="only repeats the Wikipedia article title"):
+            asyncio.run(s._propose(args, state))
+        out = asyncio.run(s._propose({**args, "research_query": "AI-generated text detection"}, state))
+    assert out["proposal_id"] == "P1"
+    assert "article-title match (rough" in s._describe("T1", trend.model_copy(update={"research_query": "Signs of AI writing"}))

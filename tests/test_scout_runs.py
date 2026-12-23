@@ -25,7 +25,7 @@ WIKI = TrendSignal(keyword="Signs of AI writing", source="wikipedia_pageviews", 
                    captured_at="2026-12-23T00:00:00+00:00", url="https://en.wikipedia.org/wiki/Signs_of_AI_writing")
 CANDIDATES = [
     TopicCandidate(topic="Signs of AI writing", pillar=AI, source_kind="trend_signal", source_urls=[WIKI.url],
-                   trend_signal=WIKI, research_query="Signs of AI writing", evidence_depth=86),
+                   trend_signal=WIKI, research_query="AI-generated text detection", evidence_depth=86),
     TopicCandidate(topic="The hidden energy cost of AI chips", pillar=AI, source_kind="scholarly_openalex",
                    source_urls=["https://doi.org/10.1/x"], evidence_hint="Nature (2025), cited 81 times."),
 ]
