@@ -2,6 +2,7 @@ import asyncio
 import csv
 import json
 import re
+import logging
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,8 +17,12 @@ from app.agent.audience_intelligence import (
 )
 from app.agent.reference_sources import EVERGREEN_TOPICS, query_openalex
 from app.agent.research_agent import _query_arxiv
+from app.agent.topic_signals import PastTopics, depth_bonus, evidence_depth, wikipedia_curiosity
 from app.config import Settings, get_settings
 from app.schemas import AudienceAssessment, ContentPillar, TopicCandidate, TrendSignal
+
+logger = logging.getLogger(__name__)
+EVIDENCE_PROBES = 12  # Most shortlist candidates checked for evidence depth in one discovery.
 
 TRUSTED_FEEDS: list[dict[str, str]] = [
     {
@@ -54,19 +59,27 @@ class TopicDiscovery:
         hook_prior: dict[str, float] | None = None,
         fetch_feeds: bool = False,
     ) -> list[TopicCandidate]:
+        pillar = pillar or self.focus_pillar
         signals = trend_signals if trend_signals is not None else self.load_trend_signals()
         candidates: list[TopicCandidate] = self._evergreen_candidates(pillar)
+        live_signals = include_live and self.settings.discovery_live_signals
 
         if include_live:
-            live_results = await asyncio.gather(
+            wiki_wanted = live_signals and pillar in (None, ContentPillar.AI_TECHNOLOGY_FUTURE)
+            *live_results, wiki = await asyncio.gather(
                 self._live_openalex(pillar),
                 self._live_arxiv(pillar),
                 self._live_feeds(pillar) if fetch_feeds else asyncio.sleep(0, result=[]),
+                self._wikipedia_signals() if wiki_wanted else asyncio.sleep(0, result=[]),
                 return_exceptions=True,
             )
             for batch in live_results:
                 if isinstance(batch, list):
                     candidates.extend(batch)
+            if isinstance(wiki, list):
+                signals = [*signals, *wiki]
+            elif isinstance(wiki, BaseException):
+                logger.info("Wikipedia curiosity signals unavailable: %s", wiki)
 
         for sig in signals:
             candidates.append(
@@ -82,6 +95,8 @@ class TopicDiscovery:
             )
 
         deduped = self._deduplicate(candidates)
+        if not self.settings.discovery_allow_repeats:
+            deduped = self._drop_repeats(deduped)
         weights = pillar_weights or PILLAR_TARGETS
         for cand in deduped:
             assessment = self.audience.assess_offline(
@@ -94,7 +109,63 @@ class TopicDiscovery:
             cand.assessment = assessment
 
         ranked = self._rank(deduped, weights, hook_prior or {})
+        if live_signals:
+            ranked = await self._check_evidence(ranked, limit, weights, hook_prior or {})
         return ranked[:limit]
+
+    @property
+    def focus_pillar(self) -> ContentPillar | None:
+        """The pillar searched when none is asked for; None means the three-pillar mix."""
+        focus = (self.settings.content_focus or "").strip().lower()
+        if focus in ("", "all"):
+            return None
+        try:
+            return ContentPillar(focus)
+        except ValueError:
+            raise ValueError(f"CONTENT_FOCUS={focus!r} is not a pillar; use one of "
+                             f"{', '.join(p.value for p in ContentPillar)} or 'all'.") from None
+
+    async def _wikipedia_signals(self) -> list[TrendSignal]:
+        return await wikipedia_curiosity()
+
+    async def _evidence_depth(self, topic: str) -> int | None:
+        return await evidence_depth(topic)
+
+    def _drop_repeats(self, candidates: list[TopicCandidate]) -> list[TopicCandidate]:
+        past = PastTopics(self.settings.output_dir)
+        kept = []
+        for cand in candidates:
+            run_id = past.covered_by(cand.topic)
+            if run_id:
+                logger.info("Skipping %r: already produced in %s", cand.topic, run_id)
+            else:
+                kept.append(cand)
+        return kept
+
+    async def _check_evidence(
+        self,
+        ranked: list[TopicCandidate],
+        limit: int,
+        weights: dict[ContentPillar, float],
+        hook_prior: dict[str, float],
+    ) -> list[TopicCandidate]:
+        """Probe the top of the shortlist; drop topics with no citable evidence, reward deep evidence.
+
+        A failed probe leaves the depth unknown (None) and keeps the topic: an outage is not missing evidence.
+        """
+        probed = ranked[: min(len(ranked), max(limit * 2, limit + 2), EVIDENCE_PROBES)]
+        gate = asyncio.Semaphore(3)
+
+        async def probe(cand: TopicCandidate) -> None:
+            async with gate:
+                cand.evidence_depth = await self._evidence_depth(cand.topic)
+
+        await asyncio.gather(*(probe(c) for c in probed))
+        for cand in probed:
+            if cand.evidence_depth == 0:
+                logger.info("Dropping %r: no cited work with an abstract was found", cand.topic)
+        kept = [c for c in probed if c.evidence_depth != 0]
+        return self._rank(kept, weights, hook_prior) + ranked[len(probed):]
 
     def _evergreen_candidates(self, pillar: ContentPillar | None) -> list[TopicCandidate]:
         out: list[TopicCandidate] = []
@@ -124,6 +195,9 @@ class TopicDiscovery:
             ("attention memory learning cognitive psychology", ContentPillar.PSYCHOLOGY_DISCIPLINE),
             ("neuroplasticity sleep brain discovery", ContentPillar.SCIENCE_DISCOVERIES),
             ("quantum entanglement deep sea exoplanet", ContentPillar.SCIENCE_DISCOVERIES),
+            ("large language model hallucination reasoning", ContentPillar.AI_TECHNOLOGY_FUTURE),
+            ("artificial intelligence energy consumption hardware", ContentPillar.AI_TECHNOLOGY_FUTURE),
+            ("robot learning humanoid autonomous", ContentPillar.AI_TECHNOLOGY_FUTURE),
         ]
         if pillar:
             queries = [(q, p) for q, p in queries if p == pillar]
@@ -241,7 +315,7 @@ class TopicDiscovery:
                 base -= 0.4
             pillar_boost = (target_share.get(c.pillar, 0.25) / max_target) * 0.9
             hook_boost = hook_prior.get(a.hook_type.value, 0.0)
-            return base + pillar_boost + hook_boost
+            return base + pillar_boost + hook_boost + depth_bonus(c.evidence_depth)
 
         return sorted(candidates, key=score, reverse=True)
 

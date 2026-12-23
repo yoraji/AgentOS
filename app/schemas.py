@@ -368,6 +368,8 @@ class TopicCandidate(BaseModel):
     requires_research: bool = True
     trend_signal: TrendSignal | None = None
     assessment: AudienceAssessment | None = None
+    # Cited, non-retracted OpenAlex works with abstracts for the topic; None when not checked or the check failed.
+    evidence_depth: int | None = None
 
 
 class VideoPerformance(BaseModel):

@@ -10,6 +10,9 @@ os.environ["GROQ_API_KEY"] = ""
 os.environ["OPENROUTER_API_KEY"] = ""
 os.environ["MISTRAL_API_KEY"] = ""
 os.environ["LLM_FALLBACK_PROVIDERS"] = ""
+# Topic discovery: no Wikipedia or OpenAlex probes from a test, and the three-pillar mix unless a test asks.
+os.environ["DISCOVERY_LIVE_SIGNALS"] = "false"
+os.environ["CONTENT_FOCUS"] = "all"
 # Pin the default so a local .env (e.g. LLM_PROVIDER=offline) cannot leak into provider tests.
 os.environ["LLM_PROVIDER"] = "auto"
 # The suite runs without Claude on purpose, so let agents use their offline paths here only.

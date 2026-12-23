@@ -43,6 +43,13 @@ class Settings(BaseSettings):
     mistral_api_key: str | None = None
     mistral_base_url: str = "https://api.mistral.ai/v1"
     mistral_model: str = "mistral-small-latest"
+    # Topic discovery. content_focus: the pillar discovery searches when none is asked for
+    # (psychology_discipline | ai_technology_future | science_discoveries), or "all" for the three-pillar mix.
+    content_focus: str = "ai_technology_future"
+    # Rising Wikipedia reading as a curiosity signal, and an OpenAlex evidence-depth check on the shortlist.
+    discovery_live_signals: bool = True
+    # False: topics already produced in output/ are left out of the shortlist.
+    discovery_allow_repeats: bool = False
     # After a provider fails in a way that waiting fixes, it goes to the end of the order for this long.
     llm_provider_cooldown_seconds: float = 120.0
     llm_timeout_seconds: float = 120.0
