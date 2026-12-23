@@ -14,6 +14,7 @@ from app.agent.educator_agent import EducatorAgent
 from app.agent.performance_intelligence import PerformanceIntelligence
 from app.agent.production_agent import ProductionAgent
 from app.agent.research_agent import ResearchAgent
+from app.agent.content_scout import ContentScout
 from app.agent.topic_discovery import TopicDiscovery, parse_trend_file
 from app.config import Settings, get_settings
 from app.schemas import ContentPillar, OrchestrateResponse
@@ -161,6 +162,7 @@ async def main() -> int:
     parser.add_argument("--level", default="beginner", help="Audience level (default: beginner)")
     parser.add_argument("--auto", action="store_true", help="Run Discovery -> Research (ReAct) -> Audience -> Script -> Quality -> Production")
     parser.add_argument("--discover", action="store_true", help="Discover and rank multi-pillar topics (with --auto, produce the top topic)")
+    parser.add_argument("--scout", action="store_true", help="ContentScout: find the best next AI/tech reels and propose angles to choose from (uses the text model)")
     parser.add_argument("--pillar", choices=[p.value for p in ContentPillar], default=None, help="Filter or steer discovery by content pillar")
     parser.add_argument("--trend-file", type=str, default=None, help="Optional JSON/CSV file of real trend signals")
     parser.add_argument("--no-feedback", action="store_true", help="Disable performance-feedback weighting")
@@ -239,8 +241,29 @@ async def main() -> int:
             print(f"  Experiment {exp.experiment_id} [{exp.status}]: {exp.name} -> winner={exp.winner_variant_id} | {exp.conclusion or exp.hypothesis}")
         return
 
+    if args.scout:
+        result = await ContentScout(settings).scout()
+        print(f"ContentScout ({result.decision_mode}, {result.iterations} tool calls, {result.candidates_seen} candidates seen)")
+        print("Proposed reels, for you to choose from (editorial picks, not virality predictions):")
+        for idx, pick in enumerate(result.picks, start=1):
+            print(f"{idx}. {pick.angle}")
+            print(f"   hook: {pick.hook}")
+            if pick.reason:
+                print(f"   why: {pick.reason}")
+            signal = pick.trend_signal
+            facts = [f"evidence: {pick.evidence_depth} cited works" if pick.evidence_depth is not None else "evidence: unknown"]
+            if signal:
+                facts.append(f"{signal.source} {signal.metric}={signal.value:g}")
+            print(f"   {' | '.join(facts)} | based on: {pick.based_on[:100]}")
+            for url in pick.source_urls[:2]:
+                print(f"   source: {url}")
+            print(f'   make it: python -m app.cli "{pick.angle}" --auto')
+        for note in result.notes:
+            print(f"Note: {note}")
+        return
+
     if not args.topic and not args.discover:
-        parser.error("topic is required unless --control-center, --setup-character, --discover, --import-analytics, --performance-report, or --evaluate-video is used")
+        parser.error("topic is required unless --control-center, --setup-character, --discover, --scout, --import-analytics, --performance-report, or --evaluate-video is used")
 
     duration = max(15, min(90, args.duration)) if args.duration else None
 

@@ -4,6 +4,7 @@ from app.agent.audience_intelligence import AudienceIntelligence
 from app.agent.educator_agent import EducatorAgent
 from app.agent.performance_intelligence import PerformanceIntelligence
 from app.agent.research_agent import ResearchAgent
+from app.agent.content_scout import ContentScout
 from app.agent.topic_discovery import TopicDiscovery
 from app.control_center.container import get_container
 from app.control_center.security import ControlCenterError, resolve_import_path
@@ -26,6 +27,7 @@ from app.schemas import (
     TopicDiscoverRequest,
     VideoCreateRequest,
     VideoCreateResponse,
+    ScoutResult,
 )
 from app.services.character_service import CharacterService
 from app.services.lesson_pipeline import LessonPipeline
@@ -71,6 +73,15 @@ async def discover_topics(request: TopicDiscoverRequest) -> list[TopicCandidate]
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Topic discovery failed: {exc}") from exc
+
+
+@router.post("/topics/scout", response_model=ScoutResult, tags=["growth"])
+async def scout_topics() -> ScoutResult:
+    """ContentScout shortlist of reel angles for a person to choose from; it never starts a reel."""
+    try:
+        return await ContentScout().scout()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Content scout failed: {exc}") from exc
 
 
 @router.post("/audience/assess", response_model=AudienceAssessment, tags=["growth"])

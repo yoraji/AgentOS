@@ -372,6 +372,33 @@ class TopicCandidate(BaseModel):
     evidence_depth: int | None = None
 
 
+class ScoutPick(BaseModel):
+    """A reel angle the ContentScout proposes. Sources and figures come from its tools, never from the model."""
+
+    proposal_id: str
+    angle: str = Field(min_length=10, max_length=160)
+    hook: str = Field(min_length=5, max_length=140)
+    reason: str = Field(default="", max_length=400)
+    pillar: ContentPillar
+    based_on: str = Field(min_length=3, max_length=300)
+    source_kind: str
+    source_urls: list[str] = Field(default_factory=list)
+    trend_signal: TrendSignal | None = None
+    evidence_depth: int | None = None
+
+
+class ScoutResult(BaseModel):
+    """A shortlist for a person to choose from; the Scout never starts a reel by itself."""
+
+    picks: list[ScoutPick] = Field(default_factory=list)
+    status: str = "awaiting_human_choice"
+    stop_reason: str | None = None
+    iterations: int = 0
+    decision_mode: str = "llm"
+    candidates_seen: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
 class VideoPerformance(BaseModel):
     video_id: str = Field(min_length=1, max_length=120)
     run_id: str | None = None
