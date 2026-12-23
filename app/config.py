@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_model: str = "openrouter/free"
+    # Mistral (free "Experiment" plan, OpenAI-compatible): https://console.mistral.ai/api-keys
+    mistral_api_key: str | None = None
+    mistral_base_url: str = "https://api.mistral.ai/v1"
+    mistral_model: str = "mistral-small-latest"
     # After a provider fails in a way that waiting fixes, it goes to the end of the order for this long.
     llm_provider_cooldown_seconds: float = 120.0
     llm_timeout_seconds: float = 120.0
@@ -106,7 +110,7 @@ class Settings(BaseSettings):
 
     @property
     def active_llm_provider(self) -> str | None:
-        """Resolved main text-LLM provider ("anthropic" | "openai" | "gemini" | "groq" | "openrouter") or None (offline)."""
+        """Resolved main text-LLM provider ("anthropic" | "openai" | "gemini" | "groq" | "openrouter" | "mistral") or None (offline)."""
         choice = (self.llm_provider or "auto").strip().lower()
         if choice == "anthropic":
             # Explicit opt-in: the SDK may also resolve credentials from ANTHROPIC_AUTH_TOKEN or an `ant auth` profile.
@@ -115,7 +119,7 @@ class Settings(BaseSettings):
             return "openai" if self.openai_api_key else None
         if choice == "gemini":
             return "gemini" if self.gemini_api_key else None
-        if choice in ("groq", "openrouter"):
+        if choice in ("groq", "openrouter", "mistral"):
             return choice if self.provider_has_key(choice) else None
         if choice == "offline":
             return None
@@ -142,12 +146,14 @@ class Settings(BaseSettings):
             return self.groq_model
         if provider == "openrouter":
             return self.openrouter_model
+        if provider == "mistral":
+            return self.mistral_model
         return None
 
     def provider_has_key(self, provider: str) -> bool:
         return bool({
             "anthropic": self.anthropic_api_key, "openai": self.openai_api_key, "gemini": self.gemini_api_key,
-            "groq": self.groq_api_key, "openrouter": self.openrouter_api_key,
+            "groq": self.groq_api_key, "openrouter": self.openrouter_api_key, "mistral": self.mistral_api_key,
         }.get(provider))
 
     @property

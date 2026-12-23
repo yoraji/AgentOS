@@ -5,7 +5,7 @@ Providers:
   built-in retries on 408/409/429/5xx, cached system prompt, effort control).
 - ``openai``: any OpenAI-compatible ``/chat/completions`` endpoint over a pooled httpx client.
 - ``gemini``: Google's OpenAI-compatible endpoint with its own key, so images and voice never use it.
-- ``groq`` / ``openrouter``: free OpenAI-compatible endpoints, normally configured as fallbacks.
+- ``groq`` / ``openrouter`` / ``mistral``: free OpenAI-compatible endpoints, normally configured as fallbacks.
 
 ``LLM_FALLBACK_PROVIDERS`` lists providers tried in order when the main one is unavailable (location refused,
 outage, rate limit, spent quota). A request a provider rejects as invalid is never moved to another provider.
@@ -196,6 +196,10 @@ def _http_category(response: httpx.Response) -> ProviderErrorCategory:
         # Groq: one request asks for more than the per-minute cap (live: qwen's 1,000 output tokens a minute). Waiting
         # never helps, so move on to the next provider at once.
         return "request_too_large"
+    if code == 402:
+        # Payment required: no plan or budget on the account (live, 23 Dec 2026: Mistral before the free plan was
+        # chosen). Waiting never helps, but the next provider may answer.
+        return "quota_exhausted"
     if code == 429:
         return "quota_exhausted" if re.search(r"PerDay|per day", response.text) else "rate_limit"
     if code in (408, 409) or code >= 500:
@@ -216,7 +220,8 @@ def _exhausted(failures: list["ProviderError"]) -> "ProviderError":
 
 def _sign_in_error(provider: str | None, model: str | None = None, status: int | None = None) -> ProviderError:
     names = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY",
-             "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+             "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+             "mistral": "MISTRAL_API_KEY"}
     key = names.get(provider or "", "the API key")
     return ProviderError(
         "authentication", provider, model,
@@ -488,6 +493,9 @@ class LLMClient:
         elif provider == "openrouter":
             base_url, api_key, model = s.openrouter_base_url, s.openrouter_api_key, s.openrouter_model
             max_tokens = max(max_tokens * 2, 4000)  # Free routes may pick a reasoning model.
+        elif provider == "mistral":
+            # Plain chat model with JSON mode; the free plan's 1 request/second limit comes back as 429 and is retried.
+            base_url, api_key, model = s.mistral_base_url, s.mistral_api_key, s.mistral_model
         else:
             base_url, api_key, model = s.openai_base_url, s.openai_api_key, s.openai_model
         payload = {

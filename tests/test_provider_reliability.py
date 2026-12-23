@@ -74,6 +74,37 @@ def call(routes: dict[str, list[httpx.Response]], s: Settings, schema=Out, prepr
 
 
 GOOGLE, GROQ, OPENROUTER = "generativelanguage.googleapis.com", "api.groq.com", "openrouter.ai"
+MISTRAL = "api.mistral.ai"
+
+
+def test_mistral_as_main_provider_sends_a_json_mode_request_with_its_own_key_and_model():
+    s = Settings(llm_provider="mistral", mistral_api_key="m-key", gemini_api_key=None, allow_offline_fallback=False)
+    assert s.active_llm_provider == "mistral" and s.active_llm_model == "mistral-small-latest"
+    result, requests, _ = call({MISTRAL: [ok()]}, s)
+    assert result == Out(title="Hi") and len(requests) == 1
+    request = requests[0]
+    assert str(request.url) == "https://api.mistral.ai/v1/chat/completions"
+    assert request.headers["authorization"] == "Bearer m-key"
+    body = json.loads(request.content)
+    assert body["model"] == "mistral-small-latest" and body["response_format"] == {"type": "json_object"}
+
+
+def test_mistral_takes_over_when_gemini_refuses_the_location_and_needs_a_key():
+    s = settings(llm_fallback_providers="mistral,groq", mistral_api_key="m-key")
+    result, requests, _ = call({GOOGLE: [httpx.Response(400, json=LOCATION)], MISTRAL: [ok()]}, s)
+    assert result == Out(title="Hi") and [r.url.host for r in requests] == [GOOGLE, MISTRAL]
+    assert settings(llm_fallback_providers="mistral").llm_provider_chain == ["gemini"]  # No key: skipped.
+    assert Settings(llm_provider="mistral", mistral_api_key=None).active_llm_provider is None
+
+
+def test_an_account_without_a_plan_moves_on_at_once():
+    """Live (23 Dec 2026): Mistral answered HTTP 402 billing_no_api_budget_configured before a plan was chosen."""
+    no_plan = httpx.Response(402, json={"message": "You need a subscription to access this API.",
+                                        "type": "billing_no_api_budget_configured"})
+    s = Settings(llm_provider="mistral", mistral_api_key="m", groq_api_key="q", llm_fallback_providers="groq",
+                 gemini_api_key=None, allow_offline_fallback=False)
+    result, requests, sleeps = call({MISTRAL: [no_plan], GROQ: [ok()]}, s)
+    assert result == Out(title="Hi") and [r.url.host for r in requests] == [MISTRAL, GROQ] and sleeps == []
 
 
 # --------------------------------------------------------------------------- 1. location refusal

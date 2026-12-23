@@ -467,7 +467,7 @@ export function StudioSettingsPage() {
           <li>Tool calls per investigation: 2-10, chosen per investigation in the Research Console.</li>
           <li>Wall clock: 240 s. Searches: at most 12 per run, 4 per call. Per search 15 s, per discover call 35 s.</li>
           <li>Search cache: <span className="mono">DISCOVERY_CACHE_HOURS</span> in .env.</li>
-          <li>Fallback text models: <span className="mono">LLM_FALLBACK_PROVIDERS</span> in .env (for example <span className="mono">groq,openrouter</span>). They take over when the main provider refuses the location, is down, or is rate-limited; an invalid request is never moved.</li>
+          <li>Fallback text models: <span className="mono">LLM_FALLBACK_PROVIDERS</span> in .env (for example <span className="mono">mistral,groq,openrouter</span>). They take over when the main provider refuses the location, is down, or is rate-limited; an invalid request is never moved.</li>
         </ul>
         <p className="muted small">More system details: <Link to="/system">System Administration</Link>.</p>
       </div>

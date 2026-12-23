@@ -209,6 +209,8 @@ class SystemService:
                      {"reasoning_effort": self.settings.groq_reasoning_effort or "provider default"}),
             fallback("openrouter", "OpenRouter (free text LLM, fallback)", self.settings.openrouter_model,
                      self.settings.openrouter_api_key, {}),
+            fallback("mistral", "Mistral (free text LLM, fallback)", self.settings.mistral_model,
+                     self.settings.mistral_api_key, {}),
             {
                 "provider_id": "anthropic_claude",
                 "name": "Anthropic Claude (text LLM)",
