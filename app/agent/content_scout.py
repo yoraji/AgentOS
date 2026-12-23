@@ -30,7 +30,7 @@ from app.agent.topic_signals import (
     search_terms,
 )
 from app.config import Settings, get_settings
-from app.schemas import ContentPillar, ScoutPick, ScoutResult, TopicCandidate
+from app.schemas import ContentPillar, ScoutCandidate, ScoutPick, ScoutResult, TopicCandidate
 from app.services.motion.arc import HOOK_MAX_WORDS, HOOK_MIN_WORDS
 
 logger = logging.getLogger(__name__)
@@ -147,6 +147,7 @@ class ContentScout:
         self.discovery = TopicDiscovery(self.settings)
         self.performance = PerformanceIntelligence(self.settings)
         self.registry = ToolRegistry()
+        self._on_event: ReActEventCallback | None = None
         self._register_tools()
         self.engine = ReActEngine(
             self.registry, self.settings, policy=ScoutOfflinePolicy(),
@@ -309,6 +310,11 @@ class ContentScout:
             evidence_depth=probe.count if probe is not None else None,
             evidence_examples=probe.examples if probe is not None else [],
         )
+        if self._on_event is not None:
+            try:
+                self._on_event("scout.angle_accepted", proposals[pid].model_dump(mode="json"))
+            except Exception:  # noqa: BLE001 - a display event must never change what the Scout decides
+                logger.warning("Could not publish scout.angle_accepted for %s", pid, exc_info=True)
         shown = f"{probe.count} cited works" if probe is not None else "not checked"
         return {"summary": f"Accepted as {pid}: {angle!r} (evidence for {research_query!r}: {shown}). "
                            f"{len(proposals)} angle(s) accepted so far.", "proposal_id": pid}
@@ -331,6 +337,7 @@ class ContentScout:
         self, *, on_event: ReActEventCallback | None = None, cancel_check: CancelCheck | None = None,
     ) -> ScoutResult:
         mode = "llm" if self.llm.available else "offline_policy"
+        self._on_event = on_event
         state = await self.engine.run(
             AGENT_NAME, "Find the best next AI/technology reel topics and propose reel-ready angles.",
             on_event=on_event, cancel_check=cancel_check,
@@ -350,8 +357,13 @@ class ContentScout:
         picks = [proposals[p] for p in order][:MAX_PICKS]
         if not picks:
             notes.append("No angle passed the checks. Try again later, or widen CONTENT_FOCUS.")
-        return ScoutResult(picks=picks, stop_reason=state.stop_reason, iterations=state.iterations,
-                           decision_mode=mode, candidates_seen=len(self._pool(state)), notes=notes)
+        candidates = [
+            ScoutCandidate(candidate_id=cid, topic=c.topic, source_kind=c.source_kind, source_urls=list(c.source_urls),
+                           trend_signal=c.trend_signal, research_query=c.research_query, evidence_depth=c.evidence_depth)
+            for cid, c in self._pool(state).items()
+        ]
+        return ScoutResult(picks=picks, candidates=candidates, stop_reason=state.stop_reason, iterations=state.iterations,
+                           decision_mode=mode, candidates_seen=len(candidates), notes=notes)
 
 
 class ScoutContext(ContextBuilder):

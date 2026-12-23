@@ -396,6 +396,8 @@ class PastTopics:
         if not output_dir.exists():
             return
         for run_dir in sorted(p for p in output_dir.iterdir() if p.is_dir() and RUN_PREFIX.match(p.name)):
+            if (run_dir / "scout.json").exists():
+                continue  # A scout run proposes topics; it never produced one.
             topic = self._read_topic(run_dir)
             if topic:
                 self.entries.append((normalize_topic(topic), run_dir.name))

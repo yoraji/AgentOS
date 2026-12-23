@@ -37,6 +37,7 @@ from app.control_center.contracts import (
     VideoSummary,
 )
 from app.control_center.events import sse_event_generator
+from app.control_center.scouts import ScoutRunDetail, ScoutRunSummary
 from app.control_center.investigations import (
     ChallengeRequest,
     ChallengeResponse,
@@ -361,6 +362,31 @@ def get_evidence(run_id: str, container: ContainerDep) -> dict:
         "evidence_graph": detail.evidence_graph,
         "claim_checks": (detail.quality_reports[-1].get("claim_checks") if detail.quality_reports else []) or [],
     }
+
+
+# ── Content Scout ────────────────────────────────────────────────────────
+@router.post("/scouts", response_model=ScoutRunSummary, status_code=202,
+             summary="Start a Content Scout run (one at a time); it proposes reel angles and never starts a reel")
+def start_scout(request: Request, container: ContainerDep) -> ScoutRunSummary:
+    _enforce_rate(container, request, "runs")
+    return container.scouts.start()
+
+
+@router.get("/scouts", response_model=Page[ScoutRunSummary], summary="Content Scout history")
+def list_scouts(
+    container: ContainerDep, page: int = Query(default=1, ge=1), page_size: int = Query(default=25, ge=1, le=200),
+) -> Page[ScoutRunSummary]:
+    return container.scouts.list_scouts(page=page, page_size=page_size)
+
+
+@router.get("/scouts/{run_id}", response_model=ScoutRunDetail, summary="A scout run with its picks and candidates")
+def get_scout(run_id: str, container: ContainerDep) -> ScoutRunDetail:
+    return container.scouts.detail(run_id)
+
+
+@router.post("/scouts/{run_id}/cancel", response_model=ScoutRunSummary, summary="Request cooperative cancellation")
+def cancel_scout(run_id: str, container: ContainerDep) -> ScoutRunSummary:
+    return container.scouts.cancel(run_id)
 
 
 # ── Research Studio: investigations ──────────────────────────────────────

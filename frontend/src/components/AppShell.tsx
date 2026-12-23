@@ -22,6 +22,7 @@ const ICONS: Record<string, string> = {
   console: 'M4 5h16v11H4zM8 20h8M7 9l3 2-3 2M12 13h4',
   history: 'M12 7v5l3 2M4 12a8 8 0 108-8 8 8 0 00-7 4M4 4v4h4',
   graph: 'M6 6a2 2 0 100 .1M18 6a2 2 0 100 .1M12 18a2 2 0 100 .1M7.5 7.5l3.5 9M16.5 7.5l-3.5 9M8 6h8',
+  scout: 'M12 3a9 9 0 100 18 9 9 0 000-18zM15.5 8.5l-2 5-5 2 2-5z',
 };
 
 function NavIcon({ name }: { name: string }) {
@@ -56,6 +57,7 @@ const NAV_SECTIONS: Array<{ label: string; items: NavItem[] }> = [
     label: 'Operations',
     items: [
       { to: '/', label: 'Command Center', icon: 'overview', end: true },
+      { to: '/scout', label: 'Content Scout', icon: 'scout' },
       { to: '/agents', label: 'Agents', icon: 'agents' },
       { to: '/runs', label: 'Runs', icon: 'runs' },
       { to: '/approvals', label: 'Approvals', icon: 'approvals' },

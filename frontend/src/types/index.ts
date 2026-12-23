@@ -455,12 +455,42 @@ export interface ScoutPick {
   evidence_examples: string[];
 }
 
+export interface ScoutCandidate {
+  candidate_id: string;
+  topic: string;
+  source_kind: string;
+  source_urls: string[];
+  trend_signal: ScoutTrendSignal | null;
+  research_query: string | null;
+  evidence_depth: number | null;
+}
+
 export interface ScoutResult {
   picks: ScoutPick[];
+  candidates: ScoutCandidate[];
   status: string;
   stop_reason: string | null;
   iterations: number;
   decision_mode: string;
   candidates_seen: number;
   notes: string[];
+}
+
+/** A Content Scout run (GET /api/v1/scouts, /api/v1/scouts/{run_id}). */
+export interface ScoutRunSummary {
+  run_id: string;
+  status: string;
+  created_at: string;
+  completed_at: string | null;
+  duration_ms: number | null;
+  current_stage: string | null;
+  cancel_requested: boolean;
+  error: string | null;
+  pick_count: number | null;
+  candidates_seen: number | null;
+  decision_mode: string | null;
+}
+
+export interface ScoutRunDetail extends ScoutRunSummary {
+  result: ScoutResult | null;
 }

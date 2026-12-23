@@ -26,6 +26,12 @@ What the agent sees: each candidate with only tool-reported facts (source, curio
 
 The final answer only orders accepted proposal ids. Sources, trend figures and evidence depth on each `ScoutPick` come from the candidate the tools found; anything else the model writes in `final` is ignored. Finishing is refused while no angle is accepted, or while fewer than 3 are accepted and candidates remain untried.
 
+## Control Center
+
+**Content Scout** (`/scout`, under Operations) runs the Scout in the background (`app/control_center/scouts.py`): a run with `execution_type="scout"`, files `output/<run_id>/scout.json` and `scout_result.json`, events on the usual `/api/v1/runs/{run_id}/stream`. The page shows the current stage and elapsed time, a plain-language activity feed (searches, evidence checks, refusals with their reason), accepted angles as soon as they are accepted (`scout.angle_accepted`), and every candidate considered. **Make this reel** opens New Run with the topic and pillar filled in; the person starts it. Only one scout runs at a time (HTTP 409 otherwise), and a run can be cancelled. Scout folders are re-indexed from their manifest after a restart and never count as produced topics. The New Run dialog lists the latest finished picks.
+
+API: `POST /api/v1/scouts` (202), `GET /api/v1/scouts`, `GET /api/v1/scouts/{run_id}`, `POST /api/v1/scouts/{run_id}/cancel`. The synchronous `POST /api/v1/topics/scout` remains for scripts.
+
 ## Failures
 
 - No provider and `ALLOW_OFFLINE_FALLBACK=false`: `LLMFailureError`, as for every agent.

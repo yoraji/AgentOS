@@ -395,10 +395,23 @@ class ScoutPick(BaseModel):
     evidence_examples: list[str] = Field(default_factory=list)
 
 
+class ScoutCandidate(BaseModel):
+    """A topic the Scout considered, as its tools found it (for transparency next to the picks)."""
+
+    candidate_id: str
+    topic: str
+    source_kind: str
+    source_urls: list[str] = Field(default_factory=list)
+    trend_signal: TrendSignal | None = None
+    research_query: str | None = None
+    evidence_depth: int | None = None
+
+
 class ScoutResult(BaseModel):
     """A shortlist for a person to choose from; the Scout never starts a reel by itself."""
 
     picks: list[ScoutPick] = Field(default_factory=list)
+    candidates: list[ScoutCandidate] = Field(default_factory=list)
     status: str = "awaiting_human_choice"
     stop_reason: str | None = None
     iterations: int = 0

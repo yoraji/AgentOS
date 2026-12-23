@@ -12,6 +12,7 @@ from app.control_center.events import DBLogHandler, EventBus
 from app.control_center.indexer import ArtifactIndexer
 from app.control_center.investigations import InvestigationService
 from app.control_center.run_service import RunService
+from app.control_center.scouts import ScoutService
 from app.control_center.security import Authenticator, RateLimiter, resolve_token
 from app.control_center.system_service import SystemService
 
@@ -28,6 +29,7 @@ class ControlCenterContainer:
         self.runs = RunService(self.db, self.bus, self.indexer, self.evaluations, self.settings)
         self.approvals = ApprovalService(self.db, self.bus, self.settings)
         self.investigations = InvestigationService(self.db, self.bus, self.settings)
+        self.scouts = ScoutService(self.db, self.bus, self.settings)
         self.system = SystemService(self.db, self.registry, self.runs, self.settings)
         self.authenticator = Authenticator(resolve_token(self.settings))
         self.rate_limiter = RateLimiter(self.settings.control_center_rate_limit_per_minute)

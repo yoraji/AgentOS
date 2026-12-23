@@ -69,6 +69,10 @@ class ArtifactIndexer:
         manifest_path = run_dir / "investigation.json"
         if manifest_path.exists():
             return self._index_investigation(run_dir, manifest_path)
+        if (run_dir / "scout.json").exists():
+            # A Content Scout run, not a reel: indexed from its own manifest, never as a legacy pipeline run.
+            return self._index_investigation(run_dir, run_dir / "scout.json", execution_type="scout",
+                                             topic="Content Scout")
         orch_path = run_dir / "orchestrator_result.json"
         marker = orch_path if orch_path.exists() else run_dir / "lesson.json"
         if not marker.exists():
@@ -168,8 +172,10 @@ class ArtifactIndexer:
         self.db.set_index_meta(meta_key, st.st_mtime_ns, st.st_size, "run")
         return True
 
-    def _index_investigation(self, run_dir: Path, manifest_path: Path) -> bool:
-        """Research Studio investigations keep their own manifest; their status comes from it, never from guesses."""
+    def _index_investigation(
+        self, run_dir: Path, manifest_path: Path, execution_type: str = "investigation", topic: str | None = None,
+    ) -> bool:
+        """Runs with their own manifest (investigations, scouts): status comes from it, never from guesses."""
         run_id = run_dir.name
         if self.db.get_run(run_id) is not None:
             return False
@@ -180,7 +186,7 @@ class ArtifactIndexer:
         status = {"completed": RunStatus.COMPLETED, "cancelled": RunStatus.CANCELLED}.get(
             str(manifest.get("status")), RunStatus.FAILED)
         created_at = manifest.get("created_at") or parse_run_timestamp(run_id)
-        self.db.create_run(run_id, str(manifest.get("subject") or run_id), "investigation", str(run_dir.resolve()),
+        self.db.create_run(run_id, topic or str(manifest.get("subject") or run_id), execution_type, str(run_dir.resolve()),
                            status=status, indexed_from_disk=True, created_at=created_at)
         completed_at = manifest.get("completed_at")
         duration_ms = None

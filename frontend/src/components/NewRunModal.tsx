@@ -1,11 +1,22 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, ApiError } from '../api/client';
 import type { RunSummary, ScoutPick } from '../types';
 import { Modal } from './Modal';
 import { ScoutPanel } from './ScoutPanel';
 
-export function NewRunModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function NewRunModal({
+  open,
+  onClose,
+  initialTask,
+  initialPillar,
+}: {
+  open: boolean;
+  onClose: () => void;
+  /** Pre-fills the topic (e.g. a Content Scout pick); the person still reviews it and starts the run. */
+  initialTask?: string;
+  initialPillar?: string;
+}) {
   const navigate = useNavigate();
   const [task, setTask] = useState('');
   const [discoverTopic, setDiscoverTopic] = useState(false);
@@ -17,6 +28,15 @@ export function NewRunModal({ open, onClose }: { open: boolean; onClose: () => v
   const [autoEvaluate, setAutoEvaluate] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open && initialTask) {
+      setDiscoverTopic(false);
+      setTask(initialTask);
+      setPillar(initialPillar ?? '');
+      setError(null);
+    }
+  }, [open, initialTask, initialPillar]);
 
   const applyPick = (pick: ScoutPick) => {
     setDiscoverTopic(false);
@@ -66,7 +86,14 @@ export function NewRunModal({ open, onClose }: { open: boolean; onClose: () => v
           <input type="checkbox" checked={discoverTopic} onChange={(e) => setDiscoverTopic(e.target.checked)} />
           Autonomously discover and rank the next topic
         </label>
-        <ScoutPanel onPick={applyPick} disabled={submitting} />
+        <ScoutPanel
+          onPick={applyPick}
+          disabled={submitting}
+          onOpenScout={() => {
+            onClose();
+            navigate('/scout');
+          }}
+        />
         <div className="field">
           <label className="field-label" htmlFor="run-task">Topic or research task</label>
           <textarea

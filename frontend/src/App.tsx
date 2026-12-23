@@ -23,6 +23,7 @@ import {
   StudioSettingsPage,
 } from './pages/ResearchStudioPages';
 import { RunsPage } from './pages/RunsPage';
+import { ScoutPage } from './pages/ScoutPage';
 import { StudioPage } from './pages/StudioPage';
 import { SystemPage } from './pages/SystemPage';
 import { VideoDetailPage } from './pages/VideoDetailPage';
@@ -95,6 +96,8 @@ export function AppRoutes() {
           <Route path="/agents/:agentId" element={<AgentDetailPage />} />
           <Route path="/runs" element={<RunsPage />} />
           <Route path="/runs/:runId" element={<RunDetailPage />} />
+          <Route path="/scout" element={<ScoutPage />} />
+          <Route path="/scout/:runId" element={<ScoutPage />} />
           <Route path="/studio" element={<StudioPage />} />
           <Route path="/studio/:videoId" element={<VideoDetailPage />} />
           <Route path="/evaluations" element={<EvaluationsPage />} />
