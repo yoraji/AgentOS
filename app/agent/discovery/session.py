@@ -31,8 +31,10 @@ from app.agent.discovery.planning import (
     ResearchCompletionEvaluator,
     answer_type,
     concept_key,
+    _REFERENCE_FIRST,
     is_redundant,
     keywords,
+    question_kind,
     validate_plan,
 )
 from app.agent.discovery.sources import (
@@ -535,6 +537,9 @@ class DiscoveryToolkit:
                 skipped.append(f"- {spec.source} '{spec.query[:60]}': skipped, {why}")
             elif len(runnable) < session.searches_left:
                 runnable.append(spec)
+        reference = self._reference_first(session, runnable)
+        if reference is not None:
+            runnable.insert(0, reference)
         if not runnable:
             summary = ("No search was run: each one repeats an earlier search, its concept is exhausted, or the search "
                        "budget is used up. Change the concept, the source type or the provider, not the wording.\n"
@@ -614,6 +619,33 @@ class DiscoveryToolkit:
             "summary": "\n".join(lines), "status_text": _describe(report),
             "new_items": len(fresh), "completion": report.model_dump(),
         }
+
+    def _reference_first(self, session: DiscoverySession, runnable: list[SearchSpec]) -> SearchSpec | None:
+        """An encyclopedia search for a definition question that has not had one.
+
+        The model picks its own searches, and for "what is an LLM / machine learning" it picked only papers: no
+        Wikipedia search in any run before 23 Dec 2026. Papers assume the definition rather than state it, so those
+        runs failed ("no academic source with a usable abstract") or rested a basic definition on a new preprint.
+        """
+        if len(runnable) >= session.searches_left:
+            return None
+        tried = session.attempted + runnable
+        for number, question in enumerate(session.questions, 1):
+            if (question.kind or question_kind(question, session.task)) != "definition":
+                continue
+            if any(s.source in _REFERENCE_FIRST and s.question == number for s in tried):
+                continue
+            for strategy in self.planner.strategies(session, number):
+                source = next((s for s in strategy.sources if s in _REFERENCE_FIRST and self.registry.is_available(s)), None)
+                if source is None:
+                    continue
+                spec = SearchSpec(source=source, query=strategy.query, perspective=question.perspective, question=number)
+                if is_redundant(spec, tried, session.subject):
+                    continue
+                session.suggested[(source, " ".join(strategy.query.lower().split()))] = (
+                    "reference_first", "an encyclopedia states what the subject is; a new paper assumes it")
+                return spec
+        return None
 
     @staticmethod
     def _line(session: DiscoverySession, item: DiscoveredItem) -> str:

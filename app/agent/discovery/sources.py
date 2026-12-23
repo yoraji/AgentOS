@@ -82,8 +82,22 @@ async def search_arxiv_source(query: str, limit: int) -> list[DiscoveredItem]:
     words = [w for w in words if w not in research_agent.STOPWORDS][:5]
     if not words:
         return []
-    papers = await research_agent._query_arxiv(" AND ".join(f"all:{w}" for w in words), None, limit, sort_by="relevance")
-    return [arxiv_item(p) for p in papers]
+    papers = await research_agent._query_arxiv(arxiv_terms_query(words), None, limit * 2, sort_by="relevance")
+    return [arxiv_item(p) for p in on_topic_papers(papers, words)][:limit]
+
+
+def arxiv_terms_query(words: list[str]) -> str:
+    """Every word in the title or abstract. ``all:`` also matches comments and metadata, which let off-topic papers in
+    (a power-grid paper for a physics question about force and power, 21 Dec 2026)."""
+    return " AND ".join(f"(ti:{w} OR abs:{w})" for w in words)
+
+
+def on_topic_papers(papers: list[dict[str, Any]], words: list[str]) -> list[dict[str, Any]]:
+    """Only papers whose title and abstract really use every keyword (arXiv's own matching is loose)."""
+    from app.agent.topic_signals import mentions
+
+    return [p for p in papers
+            if all(mentions(w, f"{p.get('title', '')} {p.get('abstract', '')}".lower()) for w in words)]
 
 
 def arxiv_item(paper: dict[str, Any]) -> DiscoveredItem:

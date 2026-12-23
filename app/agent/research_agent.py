@@ -8,7 +8,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.discovery.session import DiscoverArgs, DiscoveryToolkit, ExtractEvidenceArgs
-from app.agent.discovery.sources import default_registry
+from app.agent.discovery.sources import arxiv_terms_query, default_registry, on_topic_papers
 from app.agent.discovery.audit import audit_research
 from app.agent.discovery.models import DiscoveryReport
 from app.agent.discovery.outcome import ResearchController, question_outcomes
@@ -133,25 +133,20 @@ async def search_arxiv(args: dict[str, Any], state: ReActState) -> dict[str, Any
         w for w in re.findall(r"[a-zA-Z][a-zA-Z0-9-]{2,}", raw_query.lower())
         if w not in STOPWORDS
     ][:3]
+    # No forced category: "cat:cs.AI" gave a physics question only AI papers (21 Dec 2026). An explicit query is kept.
     if any(tok in raw_query for tok in ("cat:", "ti:", "abs:", "all:")):
         search_query = raw_query.replace("+", " ")
     elif keywords:
-        search_query = "cat:cs.AI AND " + " AND ".join(f"all:{kw}" for kw in keywords)
+        search_query = arxiv_terms_query(keywords)
     else:
-        search_query = "cat:cs.AI AND (all:agent OR all:reasoning OR all:multimodal)"
+        return {"summary": "No search terms left after removing common words; give 2-4 technical keywords."}
 
     # Newest-first only suits requests for news; otherwise it buries the papers that matter.
     wants_news = any(w in state.task.lower() for w in ("recent", "latest", "new ", "news"))
     order = {} if wants_news else {"sort_by": "relevance"}
     papers = await _query_arxiv(search_query, None, args["max_results"], **order)
-    if not papers and keywords:
-        await asyncio.sleep(1.5)
-        papers = await _query_arxiv(f"cat:cs.AI AND all:{keywords[0]}", None, args["max_results"], **order)
     if keywords:
-        papers = [p for p in papers if is_on_topic(state.task, p["title"], p["abstract"])]
-    elif not papers:
-        await asyncio.sleep(1.5)
-        papers = await _query_arxiv("cat:cs.AI AND (all:agent OR all:reasoning)", None, args["max_results"])
+        papers = [p for p in on_topic_papers(papers, keywords) if is_on_topic(state.task, p["title"], p["abstract"])]
 
     found = {p["arxiv_id"] for p in papers}
     state.artifacts["papers"] = papers + [p for p in state.artifacts.get("papers") or [] if p["arxiv_id"] not in found]

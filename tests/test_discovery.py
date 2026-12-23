@@ -93,12 +93,55 @@ ARXIV_XML = """<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arx
 
 def test_arxiv_adapter():
     def handler(request):
-        assert request.url.params["search_query"] == "all:caffeine AND all:models"
+        # Title or abstract only: "all:" also matched comments and metadata and let off-topic papers in.
+        assert request.url.params["search_query"] == "(ti:caffeine OR abs:caffeine) AND (ti:models OR abs:models)"
         return httpx.Response(200, text=ARXIV_XML)
     with mock_http(handler):
         [got] = asyncio.run(src.search_arxiv_source("caffeine models", 3))
     assert (got.reference_id, got.kind, got.doi) == ("arxiv:2401.00001", SourceKind.PREPRINT, "10.1000/abc")
     assert got.source_ids == {"arxiv": "2401.00001v2"}  # The original, versioned ID is preserved.
+
+
+def test_arxiv_adapter_drops_papers_that_do_not_use_every_keyword():
+    off_topic = ARXIV_XML.replace("</entry>", "</entry><entry><id>http://arxiv.org/abs/2602.15350v1</id>"
+                                  "<title>Fine-Tuning LLMs for the Power Grid</title><summary>Grid actions.</summary>"
+                                  "<published>2026-02-17T00:00:00Z</published><author><name>B</name></author></entry>")
+    with mock_http(lambda request: httpx.Response(200, text=off_topic)):
+        got = asyncio.run(src.search_arxiv_source("caffeine models", 3))
+    assert [g.reference_id for g in got] == ["arxiv:2401.00001"]
+
+
+def test_legacy_arxiv_tool_does_not_force_the_ai_category():
+    from app.agent.research_agent import search_arxiv
+    queries = []
+
+    def handler(request):
+        queries.append(request.url.params["search_query"])
+        return httpx.Response(200, text=ARXIV_XML)
+    state = ReActState(agent_name="ResearchAgent", task="caffeine models")
+    with mock_http(handler):
+        asyncio.run(search_arxiv({"query": "caffeine models", "max_results": 3}, state))
+    assert queries == ["(ti:caffeine OR abs:caffeine) AND (ti:models OR abs:models)"]
+
+
+def test_a_definition_question_gets_an_encyclopedia_search_once(tmp_path):
+    wiki = item("wiki:en.wikipedia.org:1", title="Machine learning", provider="wikipedia", kind=SourceKind.REFERENCE_WORK,
+                abstract="Machine learning is a field of study in artificial intelligence concerned with statistical "
+                         "algorithms that learn from data and generalise to unseen data.")
+    seen: list[str] = []
+
+    async def wikipedia(query, limit):
+        seen.append(query)
+        return [wiki]
+    tk = toolkit(tmp_path, registry(openalex=returns(item()), wikipedia=wikipedia))
+    state = ReActState(agent_name="ResearchAgent", task="What is machine learning?")
+    questions = [{"text": "What is machine learning, and what defines it?", "perspective": "evidence", "kind": "definition"},
+                 {"text": "What are the limitations of machine learning?", "perspective": "critical"}]
+    # The model asks only for papers, as it did in every "what is" run before 23 Dec 2026.
+    out = asyncio.run(tk.discover({"questions": questions, "searches": [spec("openalex", "machine learning")]}, state))
+    assert seen == ["machine learning"] and "wikipedia 'machine learning' [reference_first]" in out["summary"]
+    asyncio.run(tk.discover({"searches": [spec("openalex", "machine learning limitations", question=2)]}, state))
+    assert seen == ["machine learning"]  # Asked once: the definition question has had its encyclopedia search.
 
 
 @pytest.mark.parametrize("work_type,source_type,kind", [
