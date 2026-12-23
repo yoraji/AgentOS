@@ -7,7 +7,7 @@ because both mention hearts. The model names existing IDs and labels only, so it
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.agent.discovery.models import DiscoveredItem, ResearchQuestion
 from app.agent.llm import LLMClient
@@ -65,6 +65,19 @@ SECOND_HAND = re.compile(
 FIT_RELEVANCE = {"direct": 0.9, "partial": 0.6, "off": 0.0}
 
 
+# The model is asked to name claims by their short ID ("C3"). Live run (Gemini, 23 Dec 2026): it echoed the whole
+# listing line instead ("C3 [source: ...] Spending more than two hours ..."), every name failed to match, and ten
+# correctly judged claims were silently counted as answering nothing. Only the leading ID is ever used.
+_CLAIM_ID = re.compile(r"^\s*[\[(\"']?\s*(C\d+)\b")
+
+
+def claim_id(value: Any) -> Any:
+    """The leading "C<n>" of a model-written claim reference, or the value unchanged when it has none."""
+    if isinstance(value, str) and (m := _CLAIM_ID.match(value)):
+        return m.group(1)
+    return value
+
+
 class ScreenVerdict(BaseModel):
     result: int
     fit: Literal["direct", "partial", "off"]
@@ -80,6 +93,8 @@ class ClaimVerdict(BaseModel):
     topic: str = "none"  # "for", "against", "explains" or "none"
     answers: list[int] = Field(default_factory=list)
 
+    _id = field_validator("claim", mode="before")(classmethod(lambda cls, v: claim_id(v)))
+
 
 class ClaimRelation(BaseModel):
     a: str
@@ -87,11 +102,18 @@ class ClaimRelation(BaseModel):
     relation: str  # "supports" or "contradicts"; anything else is dropped, so one slip does not void the review.
     point: str = ""
 
+    _ids = field_validator("a", "b", mode="before")(classmethod(lambda cls, v: claim_id(v)))
+
 
 class FocusVerdict(BaseModel):
     helpful: list[str] = Field(default_factory=list)
     partial: list[str] = Field(default_factory=list)
     reasons: dict[str, str] = Field(default_factory=dict)
+
+    _ids = field_validator("helpful", "partial", mode="before")(
+        classmethod(lambda cls, v: [claim_id(x) for x in v] if isinstance(v, list) else v))
+    _reason_ids = field_validator("reasons", mode="before")(
+        classmethod(lambda cls, v: {claim_id(k): r for k, r in v.items()} if isinstance(v, dict) else v))
 
 
 class FocusResult(BaseModel):
@@ -140,7 +162,8 @@ class EvidenceJudge:
         listing = "\n".join(
             f"{name} [source: {titles[label.rpartition('#')[0]][:90]}] {claims[label]['claim']}" for name, label in names.items()
         )
-        response = await self._ask(EvidenceReview, REVIEW_PROMPT, f"{_questions(task, questions)}\n\nCLAIMS:\n{listing}", 2500)
+        response = await self._ask(EvidenceReview, REVIEW_PROMPT, f"{_questions(task, questions)}\n\nCLAIMS:\n{listing}", 2500,
+                                   preprocess=_require_known_ids(names))
         if response is None:
             return None
         return EvidenceReview(
@@ -179,12 +202,28 @@ class EvidenceJudge:
             reasons={names[c]: r.strip()[:240] for c, r in response.reasons.items() if c in names},
         )
 
-    async def _ask(self, schema: type[Any], system: str, user: str, max_tokens: int) -> Any:
+    async def _ask(self, schema: type[Any], system: str, user: str, max_tokens: int, preprocess: Any = None) -> Any:
         try:
-            return await self.llm.complete_json(schema, system, user, temperature=0.0, max_tokens=max_tokens)
+            return await self.llm.complete_json(schema, system, user, temperature=0.0, max_tokens=max_tokens,
+                                                preprocess=preprocess)
         except Exception as exc:  # noqa: BLE001 - offline_fallback raises unless offline output is allowed
             self.llm.offline_fallback("ResearchAgent evidence judge", exc)
             return None
+
+
+def _require_known_ids(names: dict[str, str]) -> Any:
+    """Reject a review whose verdicts name none of the listed claims: that is a malformed answer (and gets one repair
+    attempt), never a judgement that nothing answers the question."""
+
+    def check(data: dict[str, Any]) -> dict[str, Any]:
+        verdicts = data.get("claims") if isinstance(data.get("claims"), list) else []
+        ids = [claim_id(v.get("claim")) for v in verdicts if isinstance(v, dict)]
+        if ids and not any(i in names for i in ids):
+            raise ValueError(f"The review named none of the listed claims ({', '.join(map(str, ids[:3]))}...); "
+                             f"use only the IDs {', '.join(list(names)[:3])}... exactly as given.")
+        return data
+
+    return check
 
 
 def _questions(task: str, questions: list[ResearchQuestion]) -> str:

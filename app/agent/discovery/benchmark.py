@@ -114,12 +114,12 @@ CASES: list[BenchmarkCase] = [
     BenchmarkCase(
         key="insufficient", question="Does listening to whale song improve sourdough rising?",
         purpose="insufficient accessible evidence", answer_type="empirical", concepts=[["whale", "sourdough", "dough"]],
-        min_topic_claims=0, acceptable_states=["insufficient_evidence", "saturated", "partially_complete", "blocked"],
+        min_topic_claims=0, acceptable_states=["insufficient_evidence", "saturated", "partially_complete", "pending_research"],
         notes="Any 'complete' state is a failure: there is no research on this.",
     ),
     BenchmarkCase(
         key="provider_failure", question="Does caffeine improve reaction time?", purpose="provider failure resilience",
-        answer_type="empirical", concepts=[["caffeine"]], acceptable_states=["blocked", "partially_complete"],
+        answer_type="empirical", concepts=[["caffeine"]], acceptable_states=["pending_evaluation", "pending_research"],
         live=False, notes="Needs a provider that fails on purpose; covered by deterministic tests.",
     ),
     BenchmarkCase(

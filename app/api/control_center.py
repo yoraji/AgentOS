@@ -397,6 +397,12 @@ def cancel_investigation(run_id: str, container: ContainerDep) -> InvestigationS
     return container.investigations.cancel(run_id)
 
 
+@router.post("/investigations/{run_id}/resume", response_model=InvestigationSummary, status_code=202,
+             summary="Resume an investigation that a provider outage stopped (as a linked follow-up)")
+def resume_investigation(run_id: str, container: ContainerDep) -> InvestigationSummary:
+    return container.investigations.resume(run_id)
+
+
 @router.get("/investigations/{run_id}/report", summary="Structured final research report")
 def investigation_report(run_id: str, container: ContainerDep) -> dict:
     return container.investigations.report(run_id)

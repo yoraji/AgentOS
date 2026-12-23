@@ -211,6 +211,23 @@ describe('Research Studio pages', () => {
     expect(screen.getByText('No investigation selected')).toBeInTheDocument();
   });
 
+  it('offers to resume an investigation that a provider outage paused', async () => {
+    const paused = { ...detail, research_state: 'pending_evaluation', state_reasons: ['The model provider failed during the investigation.'] };
+    const base = globalThis.fetch as unknown as (i: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!init?.method && url.match(/\/api\/v1\/investigations\/[^/?]+$/)) {
+        return new Response(JSON.stringify(paused), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return base(input, init);
+    }));
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={[`/investigations/${RUN}`]}><AppRoutes /></MemoryRouter>);
+    expect(await screen.findByText(/Paused, not judged/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Resume investigation' }));
+    await waitFor(() => expect(posted.some((p) => p.url.endsWith(`/investigations/${RUN}/resume`))).toBe(true));
+  });
+
   it('lists investigations with their research state', async () => {
     render(<MemoryRouter initialEntries={['/investigations']}><AppRoutes /></MemoryRouter>);
     expect(await screen.findByRole('link', { name: detail.subject })).toBeInTheDocument();

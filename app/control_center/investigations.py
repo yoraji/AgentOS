@@ -19,7 +19,8 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError
 
 from app.agent.discovery.models import DiscoveryReport
-from app.agent.discovery.outcome import research_outcome
+from app.agent.discovery.outcome import PENDING_STATES, research_outcome
+from app.agent.llm import LLMClient
 from app.config import Settings
 from app.control_center.contracts import Page, RunStatus, StrictModel
 from app.control_center.database import ControlCenterDB
@@ -733,6 +734,29 @@ class InvestigationService:
             parent_run_id=run_id, follow_up_kind=k.value, focus={"target": req.target, "question": req.question},
         )
         return ChallengeResponse(mode="investigation", kind=k, investigation=child)
+
+    def resume(self, run_id: str) -> InvestigationSummary:
+        """Continue an investigation that a provider outage stopped, as a linked follow-up run.
+
+        The stopped run is never changed: its evidence and reasons stay as recorded. The follow-up asks the same
+        question; searches the stopped run already made are answered from the discovery cache (DISCOVERY_CACHE_HOURS),
+        so retrieval is not repeated against the APIs, and the evidence is judged again from the start.
+        """
+        self._dir(run_id)
+        manifest = self._manifest(run_id) or {}
+        state, cause = manifest.get("research_state"), manifest.get("stop_cause")
+        resumable = state in PENDING_STATES or (state == "blocked" and cause in ("model_failure", "provider_failure"))
+        if manifest.get("status") != "completed" or not resumable:
+            raise ControlCenterError(409, "not_resumable",
+                                     f"Only an investigation stopped by a provider outage can be resumed (state: {state}).")
+        if not LLMClient(self.settings).providers:
+            raise ControlCenterError(503, "no_provider", "No model provider is configured, so the evaluation cannot "
+                                                         "continue. The investigation stays pending evaluation.")
+        return self.start(
+            InvestigationCreateRequest(subject=manifest["subject"], objectives=manifest.get("objectives"),
+                                       max_react_iterations=int(manifest.get("max_react_iterations") or 8)),
+            parent_run_id=run_id, follow_up_kind="resume_after_provider_failure",
+        )
 
 
 def _stage_for(event_type: str, data: dict[str, Any]) -> str | None:

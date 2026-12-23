@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.discovery.session import DiscoverArgs, DiscoveryToolkit, ExtractEvidenceArgs
+from app.agent.discovery.sources import default_registry
 from app.agent.discovery.audit import audit_research
 from app.agent.discovery.models import DiscoveryReport
 from app.agent.discovery.outcome import ResearchController, question_outcomes
@@ -745,7 +746,8 @@ def _apply_editorial(brief: ResearchBrief, final: dict[str, Any]) -> ResearchBri
 
 
 class ResearchAgent:
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, *, allowed_sources: list[str] | None = None) -> None:
+        """``allowed_sources`` limits discovery to these source names (an account's research profile); None = all."""
         self.settings = settings or get_settings()
         self.registry = ToolRegistry()
         self.registry.register(
@@ -797,7 +799,10 @@ class ResearchAgent:
             assess_relevance,
             timeout_seconds=10.0,
         )
-        self.discovery = DiscoveryToolkit(self.settings)
+        source_registry = default_registry(self.settings)
+        if allowed_sources is not None:
+            source_registry = source_registry.subset(allowed_sources)
+        self.discovery = DiscoveryToolkit(self.settings, registry=source_registry)
         self.registry.register(
             "discover",
             "Search several independent sources at once, merge duplicates, and report which research questions are still "

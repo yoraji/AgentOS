@@ -5,6 +5,10 @@ import os
 # Tests that need Claude pass anthropic_api_key=... explicitly (and mock the SDK client).
 os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ["GEMINI_API_KEY"] = ""
+# Fallback providers stay off too, so no test can reach Groq or OpenRouter through a developer's .env.
+os.environ["GROQ_API_KEY"] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
+os.environ["LLM_FALLBACK_PROVIDERS"] = ""
 # Pin the default so a local .env (e.g. LLM_PROVIDER=offline) cannot leak into provider tests.
 os.environ["LLM_PROVIDER"] = "auto"
 # The suite runs without Claude on purpose, so let agents use their offline paths here only.

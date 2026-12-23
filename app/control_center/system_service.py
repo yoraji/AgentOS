@@ -6,6 +6,7 @@ from typing import Any
 
 import imageio_ffmpeg
 
+from app.agent.llm import PROVIDER_HEALTH
 from app.config import Settings, get_settings
 from app.control_center.agent_registry import AgentRegistry
 from app.control_center.contracts import CapabilityStatus, ImplementationStatus, Page, RunStatus, SystemHealth, SystemOverview
@@ -173,7 +174,25 @@ class SystemService:
         failures = [e for e in events if e.event_type == "tool.execution_failed"]
         claude_active = self.settings.active_llm_provider == "anthropic"
         gemini_active = self.settings.active_llm_provider == "gemini"
-        return [
+        chain = self.settings.llm_provider_chain
+        health = PROVIDER_HEALTH.snapshot()
+
+        def text_role(name: str) -> dict[str, Any]:
+            """Where this provider sits in the text-model chain, and how it has answered since the server started."""
+            role = "off" if name not in chain else "main" if chain.index(name) == 0 else f"fallback {chain.index(name)}"
+            return {"text_chain_role": role, "health": health.get(name)}
+
+        def fallback(name: str, label: str, model: str, key: str | None, extra: dict[str, Any]) -> dict[str, Any]:
+            used = name in chain
+            return {
+                "provider_id": name, "name": label, "configured": used,
+                "availability": "configured_unverified" if used else "not_configured",
+                "models": {"chat": model, **extra}, "api_key": "[REDACTED]" if key else None,
+                "last_successful_tool_at": None, "recent_tool_failures": 0, "cost_tracking": "unavailable",
+                **text_role(name),
+            }
+
+        rows = [
             {
                 "provider_id": "google_gemini",
                 "name": "Google Gemini (text LLM)",
@@ -184,7 +203,12 @@ class SystemService:
                 "last_successful_tool_at": last_success if gemini_active else None,
                 "recent_tool_failures": len(failures) if gemini_active else 0,
                 "cost_tracking": "unavailable",
+                **text_role("gemini"),
             },
+            fallback("groq", "Groq (free text LLM, fallback)", self.settings.groq_model, self.settings.groq_api_key,
+                     {"reasoning_effort": self.settings.groq_reasoning_effort or "provider default"}),
+            fallback("openrouter", "OpenRouter (free text LLM, fallback)", self.settings.openrouter_model,
+                     self.settings.openrouter_api_key, {}),
             {
                 "provider_id": "anthropic_claude",
                 "name": "Anthropic Claude (text LLM)",
@@ -195,6 +219,7 @@ class SystemService:
                 "last_successful_tool_at": last_success if claude_active else None,
                 "recent_tool_failures": len(failures) if claude_active else 0,
                 "cost_tracking": "unavailable",
+                **text_role("anthropic"),
             },
             {
                 "provider_id": "openai_compatible",
@@ -247,6 +272,7 @@ class SystemService:
                 "cost_tracking": "zero_cost",
             },
         ]
+        return rows
 
     def list_logs(
         self,

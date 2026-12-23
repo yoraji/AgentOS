@@ -18,7 +18,8 @@ class AgentRegistry:
     def _definitions(self) -> list[dict[str, Any]]:
         active = self.settings.active_llm_provider
         has_llm = active is not None
-        llm_provider = {"anthropic": "anthropic_claude", "openai": "openai_compatible"}.get(active or "", "offline_deterministic")
+        llm_provider = {"anthropic": "anthropic_claude", "openai": "openai_compatible", "gemini": "google_gemini", "groq": "groq",
+                        "openrouter": "openrouter"}.get(active or "", "offline_deterministic")
         llm_model = self.settings.active_llm_model or "deterministic_policy"
         return [
             {

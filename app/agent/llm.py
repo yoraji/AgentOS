@@ -5,6 +5,10 @@ Providers:
   built-in retries on 408/409/429/5xx, cached system prompt, effort control).
 - ``openai``: any OpenAI-compatible ``/chat/completions`` endpoint over a pooled httpx client.
 - ``gemini``: Google's OpenAI-compatible endpoint with its own key, so images and voice never use it.
+- ``groq`` / ``openrouter``: free OpenAI-compatible endpoints, normally configured as fallbacks.
+
+``LLM_FALLBACK_PROVIDERS`` lists providers tried in order when the main one is unavailable (location refused,
+outage, rate limit, spent quota). A request a provider rejects as invalid is never moved to another provider.
 
 Every agent calls ``complete_json``; the contract (validate -> one repair retry) is identical
 across providers, so callers never branch on the provider.
@@ -14,6 +18,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 import weakref
 from collections.abc import Callable
@@ -104,8 +109,18 @@ ProviderErrorCategory = Literal[
     "network",
     "empty_response",  # 200 without any text.
     "malformed_response",  # 200 whose body is not the documented shape.
+    # Google's HTTP 400 FAILED_PRECONDITION "User location is not supported". Seen intermittently on one machine and key
+    # (23 Dec 2026): never retried at the same provider, but another eligible provider may take the call.
+    "location_unsupported",
+    "request_too_large",  # HTTP 413: larger than this provider's (free-tier) limit; a provider with more room may take it.
 ]
 _RETRYABLE: set[str] = {"rate_limit", "server", "timeout", "network", "empty_response", "malformed_response"}
+# Failures that say "this provider, now" rather than "this request": the next provider in the chain is tried.
+# invalid_request is absent on purpose: a malformed request would fail at every provider.
+_FAILOVER: set[str] = _RETRYABLE | {"location_unsupported", "quota_exhausted", "authentication", "request_too_large"}
+# A provider that failed like this goes to the end of the order for a while, so every call does not pay for it again.
+_COOLDOWN: set[str] = {"location_unsupported", "quota_exhausted", "rate_limit", "server", "timeout", "network",
+                       "authentication"}
 
 
 class ProviderError(LLMFailureError):
@@ -124,6 +139,11 @@ class ProviderError(LLMFailureError):
     @property
     def retryable(self) -> bool:
         return self.category in _RETRYABLE
+
+    @property
+    def failover(self) -> bool:
+        """Another provider may succeed where this one failed."""
+        return self.category in _FAILOVER
 
     def details(self) -> dict[str, Any]:
         return {
@@ -161,6 +181,10 @@ def provider_message(response: httpx.Response, *secrets: str | None) -> str:
 
 def _http_category(response: httpx.Response) -> ProviderErrorCategory:
     code = response.status_code
+    if code == 400 and re.search(r"location is not supported", response.text, re.I):
+        return "location_unsupported"
+    if code == 413:
+        return "request_too_large"
     if code in (401, 403) or (code == 400 and "API key not valid" in response.text):
         return "authentication"
     if code == 429:
@@ -170,8 +194,20 @@ def _http_category(response: httpx.Response) -> ProviderErrorCategory:
     return "invalid_request"
 
 
+def _exhausted(failures: list["ProviderError"]) -> "ProviderError":
+    """The error to raise when the chain is spent: the last failure, naming every provider that was tried."""
+    last = failures[-1]
+    if len(failures) == 1:
+        return last
+    tried = "; ".join(f"{f.provider} {f.category}" + (f" (HTTP {f.status})" if f.status else "") for f in failures)
+    return ProviderError(last.category, last.provider, last.model,
+                         f"All {len(failures)} configured providers failed ({tried}). Last: {last.provider_message}",
+                         last.status, last.latency_ms, sum(f.attempts for f in failures))
+
+
 def _sign_in_error(provider: str | None, model: str | None = None, status: int | None = None) -> ProviderError:
-    names = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}
+    names = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY",
+             "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
     key = names.get(provider or "", "the API key")
     return ProviderError(
         "authentication", provider, model,
@@ -181,9 +217,66 @@ def _sign_in_error(provider: str | None, model: str | None = None, status: int |
     )
 
 
+class ProviderHealth:
+    """Process-wide record of how each text provider has been answering. Shown in Settings; orders the chain."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict[str, dict[str, Any]] = {}
+
+    def _entry(self, provider: str) -> dict[str, Any]:
+        return self._state.setdefault(provider, {
+            "calls": 0, "failures": 0, "consecutive_failures": 0, "last_ok_at": None, "last_error": None,
+            "cooling_until": 0.0,
+        })
+
+    def ok(self, provider: str) -> None:
+        with self._lock:
+            e = self._entry(provider)
+            e["calls"] += 1
+            e["consecutive_failures"], e["cooling_until"], e["last_ok_at"] = 0, 0.0, time.time()
+
+    def failed(self, provider: str, error: "ProviderError", cooldown: float) -> None:
+        with self._lock:
+            e = self._entry(provider)
+            e["calls"] += 1
+            e["failures"] += 1
+            e["consecutive_failures"] += 1
+            e["last_error"] = {**error.details(), "at": time.time()}
+            if error.category in _COOLDOWN:
+                e["cooling_until"] = time.monotonic() + cooldown
+
+    def cooling(self, provider: str) -> bool:
+        with self._lock:
+            return self._state.get(provider, {}).get("cooling_until", 0.0) > time.monotonic()
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            now = time.monotonic()
+            return {p: {**{k: v for k, v in e.items() if k != "cooling_until"},
+                        "cooling_down_seconds": max(0.0, round(e["cooling_until"] - now, 1))}
+                    for p, e in self._state.items()}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._state.clear()
+
+
+PROVIDER_HEALTH = ProviderHealth()
+
+
 class LLMClient:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        # The provider and model that answered this client's most recent call (for traces and reports).
+        self.last_provider: str | None = None
+        self.last_model: str | None = None
+
+    @property
+    def providers(self) -> list[str]:
+        """Main provider first, then fallbacks; providers that just failed are moved to the end, not dropped."""
+        chain = self.settings.llm_provider_chain
+        return [p for p in chain if not PROVIDER_HEALTH.cooling(p)] + [p for p in chain if PROVIDER_HEALTH.cooling(p)]
 
     @property
     def provider(self) -> str | None:
@@ -192,7 +285,7 @@ class LLMClient:
     @property
     def available(self) -> bool:
         """True when a provider is configured. With offline fallback disabled, a missing provider raises."""
-        if self.provider is not None:
+        if self.provider is not None or self.settings.llm_provider_chain:
             return True
         if not self.settings.allow_offline_fallback:
             raise LLMFailureError(
@@ -229,21 +322,45 @@ class LLMClient:
         max_tokens: int = 2400,
         preprocess: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> TModel:
-        provider = self.provider
-        if provider is None:
+        chain = self.providers
+        if not chain:
             raise RuntimeError("No LLM provider configured (set ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY)")
+        failures: list[ProviderError] = []
+        for index, provider in enumerate(chain):
+            try:
+                result = await self._complete_with(provider, schema, system_prompt, user_prompt, temperature, max_tokens,
+                                                   preprocess)
+            except ProviderError as exc:
+                PROVIDER_HEALTH.failed(provider, exc, self.settings.llm_provider_cooldown_seconds)
+                failures.append(exc)
+                if not exc.failover or index == len(chain) - 1:
+                    raise _exhausted(failures) from exc
+                logger.warning("LLM provider %s unavailable (%s); trying %s", provider, exc.category, chain[index + 1])
+                continue
+            PROVIDER_HEALTH.ok(provider)
+            self.last_provider, self.last_model = provider, self.settings.model_for(provider)
+            return result
+        raise AssertionError("unreachable: the last provider always returns or raises")
 
+    async def _complete_with(
+        self, provider: str, schema: type[TModel], system_prompt: str, user_prompt: str, temperature: float,
+        max_tokens: int, preprocess: Callable[[dict[str, Any]], dict[str, Any]] | None,
+    ) -> TModel:
         def validate(raw_text: str) -> TModel:
             data = json.loads(_extract_json_text(raw_text))
             if preprocess is not None and isinstance(data, dict):
                 data = preprocess(data)
             return schema.model_validate(data)
 
-        call = self._call_anthropic if provider == "anthropic" else self._call_openai
+        async def call(system: str, user: str, temp: float, tokens: int) -> str:
+            if provider == "anthropic":
+                return await self._call_anthropic(system, user, temp, tokens)
+            return await self._call_openai(system, user, temp, tokens, provider=provider)
+
         raw = await call(system_prompt, user_prompt, temperature, max_tokens)
         try:
             return validate(raw)
-        except (json.JSONDecodeError, ValidationError) as first_error:
+        except ValueError as first_error:  # JSONDecodeError and ValidationError are ValueErrors; so is a preprocess check
             repair_prompt = (
                 f"{user_prompt}\n\nYour previous output failed schema validation:\n{first_error}\n"
                 f"Previous output:\n{raw[:2000]}\nReturn corrected valid JSON only."
@@ -334,14 +451,27 @@ class LLMClient:
             cache[key] = client
         return client
 
-    async def _call_openai(self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int) -> str:
+    async def _call_openai(
+        self, system_prompt: str, user_prompt: str, temperature: float, max_tokens: int, *, provider: str | None = None,
+    ) -> str:
         s = self.settings
+        provider = provider or self.provider
         retries, backoff_base = s.llm_max_retries, 0.5
-        if self.provider == "gemini":
+        extra: dict[str, Any] = {}
+        if provider == "gemini":
             retries, backoff_base = max(retries, GEMINI_MIN_RETRIES), 3.0
             base_url, api_key, model = s.gemini_base_url, s.gemini_api_key, s.gemini_model
             # Thinking shares the max_tokens budget; leave headroom above the caller's output cap.
             max_tokens = max(max_tokens * 4, 8000)
+        elif provider == "groq":
+            # Groq's free tier counts max_tokens against an 8K tokens-per-minute limit, so no extra headroom here;
+            # low reasoning effort keeps gpt-oss's reasoning from using up the answer's tokens.
+            base_url, api_key, model = s.groq_base_url, s.groq_api_key, s.groq_model
+            if s.groq_reasoning_effort:
+                extra["reasoning_effort"] = s.groq_reasoning_effort
+        elif provider == "openrouter":
+            base_url, api_key, model = s.openrouter_base_url, s.openrouter_api_key, s.openrouter_model
+            max_tokens = max(max_tokens * 2, 4000)  # Free routes may pick a reasoning model.
         else:
             base_url, api_key, model = s.openai_base_url, s.openai_api_key, s.openai_model
         payload = {
@@ -353,11 +483,11 @@ class LLMClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
+            **extra,
         }
         headers = {"Authorization": f"Bearer {api_key}"}
         client = self._openai_client()
         url = f"{base_url}/chat/completions"
-        provider = self.provider
         started = time.monotonic()
 
         def fail(category: ProviderErrorCategory, message: str, attempt: int, status: int | None = None) -> ProviderError:

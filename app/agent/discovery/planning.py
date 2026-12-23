@@ -97,7 +97,18 @@ _DEFINES = re.compile(r"\bdefin|\bmeaning of\b|\bwhat does .{1,60} mean\b", re.I
 _MECHANISM_WORDS = re.compile(r"\b(?:mechanism|cause|causing|why|how|process|works?|train|built|generat|learns?\b)", re.I)
 
 
-def question_kind(question: ResearchQuestion) -> QuestionKind:
+# Kinds whose cue words must not come from the subject itself. Live run (23 Dec 2026): "Does social media negatively
+# affect teen mental health?" had its three core questions made optional, because "social" in "social media" read as
+# "social context". A cue counts only when the question adds it, not when it merely names the topic.
+_SUBJECT_SENSITIVE = {"application", "context", "taxonomy"}
+
+
+def _cue_outside_subject(pattern: re.Pattern[str], text: str, task: str) -> bool:
+    subject = task.lower()
+    return any(m.group(0).lower().strip() not in subject for m in pattern.finditer(text))
+
+
+def question_kind(question: ResearchQuestion, task: str = "") -> QuestionKind:
     """What the question asks, from its words; the model's perspective label is only the last resort.
 
     The label is unreliable: a live run labelled "limitations of calibration methods" as practical. First match wins.
@@ -108,7 +119,10 @@ def question_kind(question: ResearchQuestion) -> QuestionKind:
     for kind, pattern in (("limitation", _LIMITATION_WORDS), ("application", _APPLICATION_WORDS),
                           ("context", _CONTEXT_WORDS), ("taxonomy", _TAXONOMY_WORDS), ("definition", _DEFINES),
                           ("mechanism", _MECHANISM_WORDS), ("definition", _DEFINITION)):
-        if pattern.search(text):
+        if kind in _SUBJECT_SENSITIVE and task:
+            if _cue_outside_subject(pattern, text, task):
+                return kind  # type: ignore[return-value]
+        elif pattern.search(text):
             return kind  # type: ignore[return-value]
     if question.perspective == "critical":
         return "limitation"
@@ -156,7 +170,7 @@ def validate_plan(task: str, questions: list[ResearchQuestion]) -> ResearchPlan:
     domain = match_domain(task)
     planned: list[ResearchQuestion] = []
     for q in questions:
-        q = q.model_copy(update={"kind": question_kind(q)})
+        q = q.model_copy(update={"kind": question_kind(q, task)})
         twin = next((p for p in planned if overlaps(p, q, subject_words)), None)
         if twin is not None:
             notes.append(f"Dropped an overlapping question: {q.text!r} asks what {twin.text!r} already asks.")
@@ -301,7 +315,7 @@ class QueryPlanner:
         Each strategy is tried on another provider once before it counts as exhausted.
         """
         question = session.questions[number - 1]
-        kind = question.kind or question_kind(question)
+        kind = question.kind or question_kind(question, session.task)
         order = self._order(session.task)
         scholarly = order["critical"] if kind == "limitation" else order["evidence"]
         reference = (*_REFERENCE_FIRST, *scholarly)

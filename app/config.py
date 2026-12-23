@@ -23,6 +23,22 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
     gemini_model: str = "gemini-3.5-flash-lite"
+    # Fallback text providers, tried in this order when the main one is unavailable (location refused, outage,
+    # rate limit or spent quota). Comma-separated; only those with a key are used. Example: "groq,openrouter".
+    # A request the provider rejects as invalid is never moved: it would fail everywhere.
+    llm_fallback_providers: str = ""
+    # Groq (free tier, OpenAI-compatible): https://console.groq.com/keys
+    groq_api_key: str | None = None
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_model: str = "openai/gpt-oss-120b"
+    # "low" keeps gpt-oss reasoning inside the free tier's per-minute token limit; "" sends no setting.
+    groq_reasoning_effort: str = "low"
+    # OpenRouter (free models, OpenAI-compatible): https://openrouter.ai/keys
+    openrouter_api_key: str | None = None
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "openrouter/free"
+    # After a provider fails in a way that waiting fixes, it goes to the end of the order for this long.
+    llm_provider_cooldown_seconds: float = 120.0
     llm_timeout_seconds: float = 120.0
     llm_max_retries: int = 2
     # False: a missing provider or a failed model call stops the run with an error naming the agent.
@@ -88,7 +104,7 @@ class Settings(BaseSettings):
 
     @property
     def active_llm_provider(self) -> str | None:
-        """Resolved text-LLM provider ("anthropic" | "openai" | "gemini") or None when running offline."""
+        """Resolved main text-LLM provider ("anthropic" | "openai" | "gemini" | "groq" | "openrouter") or None (offline)."""
         choice = (self.llm_provider or "auto").strip().lower()
         if choice == "anthropic":
             # Explicit opt-in: the SDK may also resolve credentials from ANTHROPIC_AUTH_TOKEN or an `ant auth` profile.
@@ -97,6 +113,8 @@ class Settings(BaseSettings):
             return "openai" if self.openai_api_key else None
         if choice == "gemini":
             return "gemini" if self.gemini_api_key else None
+        if choice in ("groq", "openrouter"):
+            return choice if self.provider_has_key(choice) else None
         if choice == "offline":
             return None
         if self.anthropic_api_key:
@@ -109,14 +127,39 @@ class Settings(BaseSettings):
 
     @property
     def active_llm_model(self) -> str | None:
-        provider = self.active_llm_provider
+        return self.model_for(self.active_llm_provider)
+
+    def model_for(self, provider: str | None) -> str | None:
         if provider == "anthropic":
             return self.anthropic_model
         if provider == "openai":
             return self.openai_model
         if provider == "gemini":
             return self.gemini_model
+        if provider == "groq":
+            return self.groq_model
+        if provider == "openrouter":
+            return self.openrouter_model
         return None
+
+    def provider_has_key(self, provider: str) -> bool:
+        return bool({
+            "anthropic": self.anthropic_api_key, "openai": self.openai_api_key, "gemini": self.gemini_api_key,
+            "groq": self.groq_api_key, "openrouter": self.openrouter_api_key,
+        }.get(provider))
+
+    @property
+    def llm_provider_chain(self) -> list[str]:
+        """The main text provider, then each configured fallback that has a key, without repeats."""
+        chain: list[str] = []
+        if (self.llm_provider or "").strip().lower() == "offline":
+            return chain  # Offline means no model at all, fallbacks included.
+        if self.active_llm_provider:
+            chain.append(self.active_llm_provider)
+        for name in (x.strip().lower() for x in self.llm_fallback_providers.split(",")):
+            if name and name not in chain and self.provider_has_key(name):
+                chain.append(name)
+        return chain
 
 
 @lru_cache

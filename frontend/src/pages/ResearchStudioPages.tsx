@@ -12,6 +12,33 @@ import type { CompareResponse, InvestigationDetail, InvestigationSummary } from 
 import { formatDurationMs, formatTimestamp, humanize } from '../utils/format';
 
 const ACTIVE = new Set(['created', 'queued', 'running', 'cancelling']);
+// The run stopped because a provider was unavailable; the evidence was kept and the run can be resumed.
+const PENDING = new Set(['pending_evaluation', 'pending_research']);
+
+function ResumeButton({ runId }: { runId: string }) {
+  const navigate = useNavigate();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const resume = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const child = await api.post<InvestigationSummary>(`/api/v1/investigations/${enc(runId)}/resume`);
+      navigate(`/research-studio?run=${enc(child.run_id)}`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : String(err));
+      setBusy(false);
+    }
+  };
+  return (
+    <span className="row" style={{ gap: 8 }}>
+      {error && <span role="alert" className="small">{error}</span>}
+      <button type="button" className="btn btn-primary btn-sm" onClick={() => void resume()} disabled={busy}>
+        {busy ? 'Resuming…' : 'Resume investigation'}
+      </button>
+    </span>
+  );
+}
 const EXAMPLES = [
   'Does social media negatively affect teen mental health?',
   'Is intermittent fasting better than calorie restriction for weight loss?',
@@ -281,7 +308,12 @@ function InvestigationWorkspace({ runId, only }: { runId: string; only?: Tab }) 
             <span>{d.open_question_count ?? '—'} unanswered question(s)</span>
             <span>Budget {d.max_react_iterations ?? '—'} tool calls</span>
           </div>
-          {d.status === 'completed' && d.research_state !== 'complete' && (
+          {d.status === 'completed' && PENDING.has(d.research_state || '') ? (
+            <div className="alert alert-warning row-between" style={{ gap: 12, flexWrap: 'wrap' }}>
+              <span>Paused, not judged: <strong>{humanize(d.research_state)}</strong>. {d.state_reasons[0]}</span>
+              <ResumeButton runId={d.run_id} />
+            </div>
+          ) : d.status === 'completed' && d.research_state !== 'complete' && (
             <div className="alert alert-warning">Research finished as <strong>{humanize(d.research_state)}</strong>: {d.state_reasons[0]}</div>
           )}
           {d.children.length > 0 && (
@@ -392,6 +424,18 @@ export function ComparePage() {
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────
+function ProviderHealthCell({ health }: { health?: Record<string, any> | null }) {
+  if (!health) return <span className="muted">No calls since start</span>;
+  const err = health.last_error;
+  return (
+    <span>
+      {health.calls} call(s), {health.failures} failed
+      {health.cooling_down_seconds > 0 && <> · <span className="badge badge-warning">tried last for {Math.ceil(health.cooling_down_seconds)} s</span></>}
+      {err && <div className="muted">last error: {humanize(err.category)}{err.status ? ` (HTTP ${err.status})` : ''}</div>}
+    </span>
+  );
+}
+
 export function StudioSettingsPage() {
   const { data, loading, error, refetch } = useResource<Array<Record<string, any>>>(() => api.get('/api/v1/system/providers'), []);
   return (
@@ -402,12 +446,13 @@ export function StudioSettingsPage() {
         {loading && !data ? <LoadingState /> : error && !data ? <ErrorState error={error} onRetry={refetch} /> : (
           <div className="table-wrap">
             <table className="table">
-              <thead><tr><th>Provider</th><th>Active</th><th>Availability</th><th>Models</th><th>Key</th></tr></thead>
+              <thead><tr><th>Provider</th><th>Text model role</th><th>Availability</th><th>Health</th><th>Models</th><th>Key</th></tr></thead>
               <tbody>{(data || []).map((p, i) => (
                 <tr key={i}>
                   <td>{p.name}</td>
-                  <td>{p.configured ? 'Yes' : 'No'}</td>
+                  <td>{p.text_chain_role ? humanize(p.text_chain_role) : p.configured ? 'Yes' : 'No'}</td>
                   <td>{humanize(p.availability)}</td>
+                  <td className="small"><ProviderHealthCell health={p.health} /></td>
                   <td className="mono small">{p.models ? Object.entries(p.models).map(([k, v]) => `${k}: ${v}`).join(' · ') : '—'}</td>
                   <td>{p.api_key ? 'Set (hidden)' : 'Not set'}</td>
                 </tr>
@@ -422,6 +467,7 @@ export function StudioSettingsPage() {
           <li>Tool calls per investigation: 2-10, chosen per investigation in the Research Console.</li>
           <li>Wall clock: 240 s. Searches: at most 12 per run, 4 per call. Per search 15 s, per discover call 35 s.</li>
           <li>Search cache: <span className="mono">DISCOVERY_CACHE_HOURS</span> in .env.</li>
+          <li>Fallback text models: <span className="mono">LLM_FALLBACK_PROVIDERS</span> in .env (for example <span className="mono">groq,openrouter</span>). They take over when the main provider refuses the location, is down, or is rate-limited; an invalid request is never moved.</li>
         </ul>
         <p className="muted small">More system details: <Link to="/system">System Administration</Link>.</p>
       </div>

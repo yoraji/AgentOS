@@ -9,6 +9,9 @@ export type ResearchState =
   | 'insufficient_evidence'
   | 'contested'
   | 'saturated'
+  // Infrastructure stopped the run (model or search provider unavailable); not a verdict on the evidence.
+  | 'pending_evaluation'
+  | 'pending_research'
   | 'blocked'
   | 'failed';
 

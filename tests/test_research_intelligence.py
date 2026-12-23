@@ -138,11 +138,11 @@ def test_budget_exhaustion_with_all_criteria_met_still_reports_why_it_stopped():
     assert decision.state == "complete" and decision.stop_cause == "iteration_budget"
 
 
-def test_provider_failure_blocks_research():
+def test_search_provider_failure_leaves_research_pending():
     r = report(status="saturated", criteria={k: False for k in ALL}, searches=[
         SearchRecord(round=1, source="openalex", query="q", perspective="evidence", question=1, status="timeout")])
     assert stop_cause(r, "final_answer") == "provider_failure"
-    assert ResearchController.decide(r, "final_answer").state == "blocked"
+    assert ResearchController.decide(r, "final_answer").state == "pending_research"
 
 
 def test_a_definition_completes_on_one_authoritative_source():

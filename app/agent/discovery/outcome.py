@@ -12,9 +12,14 @@ from app.agent.discovery.models import DiscoveryReport
 
 ResearchState = Literal[
     "planning", "investigating", "partially_complete", "complete", "insufficient_evidence", "contested", "saturated",
-    "blocked",
+    # Infrastructure, not evidence: the run stopped because a provider was unavailable, and can be resumed.
+    "pending_evaluation",  # The model provider failed: evidence was gathered but not (fully) judged.
+    "pending_research",  # No search provider answered: no evidence could be gathered.
+    "blocked",  # Runs saved before 23 Dec 2026 used this for both of the above.
     "failed",
 ]
+# States that say "the infrastructure stopped this run", never "the evidence is weak".
+PENDING_STATES = frozenset({"pending_evaluation", "pending_research"})
 QuestionStatus = Literal["unanswered", "partially_answered", "answered", "contested", "insufficient_evidence"]
 
 QUESTION_STATUS_RULES = {
@@ -57,7 +62,8 @@ STOP_CAUSE_TEXT = {
     "time_budget": "The time limit ran out. A spent budget is not a finished investigation.",
     "provider_failure": "No search provider answered, so no evidence could be gathered.",
     "model_failure": "The model provider failed during the investigation. What was gathered before the failure is "
-                     "kept; it was not judged further, and the investigation is not finished.",
+                     "kept but was not fully judged, so the investigation is pending evaluation, not finished. "
+                     "It can be resumed when a provider is available.",
     "repeated_actions": "The agent repeated the same action and was stopped.",
     "cancelled": "The investigation was cancelled.",
     "unknown": "The reason the research stopped was not recorded.",
@@ -154,12 +160,15 @@ class ResearchController:
         cause = stop_cause(report, stop_reason)
         audit_failed = audit is not None and audit.audit_status == "failed"
         if cause == "provider_failure" and not report.claims:
-            state: ResearchState = "blocked"
+            state: ResearchState = "pending_research"
             reasons.insert(0, STOP_CAUSE_TEXT[cause])
         elif cause == "model_failure":
-            # Never complete: the run did not finish, whatever the criteria said at the moment it stopped.
-            state = "partially_complete" if completion.criteria.get("topic_answered", False) else "blocked"
-            reasons.insert(0, STOP_CAUSE_TEXT[cause])
+            # Never complete, and never "insufficient evidence": the judge stopped, so a criterion that does not hold
+            # is unverified, not failed. Live run (23 Dec 2026): a location refusal mid-review read as "no claim
+            # answers the topic" although three claims did.
+            state = "pending_evaluation"
+            reasons = [STOP_CAUSE_TEXT[cause]] + [
+                f"not verified (evaluation did not finish): {name}" for name in failing]
         elif not completion.criteria.get("topic_answered", False):
             state = "insufficient_evidence"
             reasons.insert(0, "No extracted claim answers the topic itself.")
@@ -184,7 +193,8 @@ class ResearchController:
             state = "partially_complete"
             reasons.insert(0, STOP_CAUSE_TEXT[cause])
         if audit_failed and audit is not None:
-            reasons += [f"audit: {x}" for x in audit.blocking_issues]
+            prefix = "audit (unverified, evaluation did not finish)" if state in PENDING_STATES else "audit"
+            reasons += [f"{prefix}: {x}" for x in audit.blocking_issues]
         return ResearchOutcome(
             state=state, reasons=reasons, questions=questions, open_questions=open_questions, stop_cause=cause,
             audit_status=audit.audit_status if audit is not None else None,

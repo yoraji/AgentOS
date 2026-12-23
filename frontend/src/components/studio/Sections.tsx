@@ -23,6 +23,8 @@ const STATE_TONE: Record<string, string> = {
   insufficient_evidence: 'insufficient_evidence',
   contested: 'blocked',
   blocked: 'failed',
+  pending_evaluation: 'pending',
+  pending_research: 'pending',
   planning: 'running',
   investigating: 'running',
 };

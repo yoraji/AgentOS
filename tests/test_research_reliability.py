@@ -322,7 +322,7 @@ def test_a_provider_failure_keeps_the_partial_investigation(tmp_path):
     result, _ = run_agent(tmp_path, registry(openalex=returns(CAFFEINE)), _fails_at(3, *steps))
     assert result.stop_reason == "provider_failure"
     decision = result.discovery["decision"]
-    assert decision["stop_cause"] == "model_failure" and decision["state"] in ("partially_complete", "blocked")
+    assert decision["stop_cause"] == "model_failure" and decision["state"] == "pending_evaluation"
     assert decision["state"] != "complete" and "model provider failed" in decision["reasons"][0]
     assert result.discovery["claims"]  # The extracted evidence survived.
     assert any("Provider failure (invalid_request)" in s["observation"] for s in result.trace)
@@ -468,7 +468,7 @@ def test_a_provider_failure_while_judging_after_the_loop_keeps_the_evidence(tmp_
     assert result.stop_reason == "provider_failure"
     assert result.discovery["provider_error"]["category"] == "network"
     assert result.discovery["decision"]["stop_cause"] == "model_failure"
-    assert result.discovery["decision"]["state"] in ("blocked", "partially_complete")
+    assert result.discovery["decision"]["state"] == "pending_evaluation"
     assert result.discovery["claims"]  # Read by rule from the found paper, kept although no model judged it.
     assert all(not c["answers"] for c in result.discovery["claims"])  # Unjudged evidence answers nothing.
 

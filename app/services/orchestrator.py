@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.agent.audience_intelligence import AudienceIntelligence
+from app.agent.llm import LLMFailureError
 from app.agent.performance_intelligence import PerformanceIntelligence
 from app.agent.production_agent import ProductionAgent
 from app.agent.quality_agent import QualityAgent
@@ -116,6 +117,16 @@ class ContentOrchestrator:
                 "claims": len(research.brief.verified_claims),
             },
         )
+
+        if research.stop_reason == "provider_failure":
+            # The evidence was gathered but never fully judged. A script built on it could state what no check
+            # confirmed, so the pipeline stops here; the research is saved and pending evaluation.
+            error = (research.discovery or {}).get("provider_error") or {}
+            raise LLMFailureError(
+                f"Research for {task!r} is pending evaluation: the model provider failed before the evidence was judged "
+                f"({error.get('provider')} {error.get('category')}). The gathered research is saved in {work_dir}; "
+                "no script was written."
+            )
 
         self._check_cancel(cancel_check, "audience_intelligence")
         self._emit(on_event, "run.stage_started", {"stage": "audience_intelligence", "agent_name": "AudienceIntelligence"})

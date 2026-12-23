@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -308,6 +309,27 @@ async def search_huggingface_models_source(query: str, limit: int, token: str | 
     return items
 
 
+# --------------------------------------------------------------------------- pacing
+class SourcePacer:
+    """Process-wide politeness gap per API. Every registry and every worker thread shares it, so ten
+    accounts researching at once still send one API no more than one request per ``min_interval``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_slot: dict[str, float] = {}
+
+    def reserve(self, name: str, min_interval: float) -> float:
+        """Book the next free slot for ``name``; returns how many seconds to wait before using it."""
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot.get(name, float("-inf")))
+            self._next_slot[name] = slot + min_interval
+            return slot - now
+
+
+SOURCE_PACER = SourcePacer()
+
+
 # --------------------------------------------------------------------------- registry
 SearchFn = Callable[[str, int], Awaitable[list[DiscoveredItem]]]
 
@@ -356,6 +378,17 @@ class SourceRegistry:
 
     def describe(self) -> str:
         return "; ".join(f"{s.name} ({s.description})" for s in self._sources.values())
+
+    def subset(self, names: list[str] | tuple[str, ...]) -> "SourceRegistry":
+        """A registry holding only the named sources (an account's allow-list). Unknown names are an error,
+        so a typo in a profile cannot silently leave an account with fewer sources than it asked for."""
+        unknown = [n for n in names if n not in self._sources]
+        if unknown:
+            raise ValueError(f"Unknown discovery source(s): {', '.join(unknown)}. Known: {', '.join(self._sources)}")
+        out = SourceRegistry()
+        for name in names:
+            out.register(self._sources[name])
+        return out
 
     def record_success(self, name: str) -> None:
         source = self._sources[name]
@@ -518,7 +551,7 @@ class DiscoveryExecutor:
         if not source.available:
             return self._record(spec, round_number, "unavailable", error=source.last_error), []
 
-        wait = source.last_request_at + source.min_interval_seconds - time.monotonic()
+        wait = SOURCE_PACER.reserve(source.name, source.min_interval_seconds)
         if wait > 0:
             await asyncio.sleep(wait)
         start = source.last_request_at = time.monotonic()
