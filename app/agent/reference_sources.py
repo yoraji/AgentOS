@@ -556,7 +556,7 @@ def build_reference_brief(
         assessment = ai.assess_offline(task, pillar_hint=pillar)
         hook = assessment.suggested_hook
         angles = [
-            f"What {short_name[:50]} means for everyday life",
+            f"What {_clip_words(short_name, 50)} means for everyday life",
             "What the evidence actually supports versus common myths",
             "One practical way to apply this finding",
         ]
@@ -566,7 +566,7 @@ def build_reference_brief(
     venue = primary.get("venue", "peer-reviewed research")
     rel_text = f"Grounded in {venue} ({year}), relevant to a general audience curious about {pillar.value.replace('_', ' ')}."
 
-    title = f"{short_name[:58]}: What the Research Actually Shows"
+    title = f"{_clip_words(short_name, 58)}: What the Research Actually Shows"
     summary = primary["abstract"][:650]
 
     brief = ResearchBrief(
@@ -598,3 +598,10 @@ def build_reference_brief(
         contradicted=brief.evidence_metrics.contradicted_claims, judged=False,
     )
     return brief
+
+
+def _clip_words(text: str, limit: int) -> str:
+    """Shorten at a word boundary, so a title never ends mid-word ("self-tickle su")."""
+    if len(text) <= limit:
+        return text
+    return text[:limit + 1].rsplit(" ", 1)[0].rstrip(" ,;:-") or text[:limit]

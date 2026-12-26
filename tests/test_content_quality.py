@@ -132,6 +132,12 @@ def test_complete_sentences_are_accepted(sentence):
     assert structural_problem(sentence, [ABSTRACT]) is None
 
 
+def test_cut_sentence_names_the_words_it_dropped():
+    source = "Self-generated touch feels less intense than external touch of the same intensity. Other text."
+    problem = structural_problem("Researchers found that self-generated touch feels much less intense than external touch.", [source])
+    assert problem and "'... of the same intensity'" in problem
+
+
 def test_findings_are_preferred_over_aims():
     aim, finding = ABSTRACT.split(". ")
     assert finding_strength(aim) < 0 < finding_strength(finding)

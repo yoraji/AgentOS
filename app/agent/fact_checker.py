@@ -99,19 +99,29 @@ def structural_problem(sentence: str, source_texts: list[str]) -> str | None:
         return "Sentence is cut off inside brackets."
     if words[-1].lower() in DANGLING_ENDINGS and not sentence.rstrip().endswith("?"):
         return f"Sentence is cut off after '{words[-1]}'."
-    if _cut_from_source(words, source_texts):
-        return "Sentence stops in the middle of a sentence copied from the source."
+    dropped = _cut_from_source(words, source_texts)
+    if dropped is not None:
+        # Name the missing words: "rewrite broken sentences" alone left the writer repeating the same cut.
+        return (
+            "Sentence stops in the middle of a sentence copied from the source, which goes on: "
+            f"'... {dropped}'. Keep that ending or rephrase the finding in your own words."
+        )
     if PAPER_VOICE.search(sentence):
         return "Sentence describes the paper in its own voice instead of telling the viewer what was found."
     return None
 
 
-def _cut_from_source(words: list[str], source_texts: list[str]) -> bool:
+def _cut_from_source(words: list[str], source_texts: list[str]) -> str | None:
+    """The source words the sentence dropped, when it ends where a copied source sentence carries on."""
     if len(words) < 8:
-        return False
+        return None
     tail = re.compile(r"\b" + r"[^\w]+".join(re.escape(w) for w in words[-5:]) + r"\b", re.I)
     matches = [(text, m) for text in source_texts for m in tail.finditer(text)]
-    return bool(matches) and not any(CLAUSE_BOUNDARY.match(text[m.end():]) for text, m in matches)
+    if not matches or any(CLAUSE_BOUNDARY.match(text[m.end():]) for text, m in matches):
+        return None
+    text, m = matches[0]
+    rest = re.split(r"(?<=[.!?;])\s", text[m.end():].strip(), maxsplit=1)[0]
+    return " ".join(rest.split()[:12]).rstrip(".!?;") or "..."
 
 
 def _digits(text: str) -> set[str]:
