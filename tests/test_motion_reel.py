@@ -108,6 +108,17 @@ def test_hook_is_held_to_five_to_twelve_words():
     assert " ".join(s.narration for s in spec.scenes).startswith(long_hook)  # wording unchanged
 
 
+def test_five_beat_script_gives_each_stage_its_own_scene_voice_and_image():
+    beats = [("hook", "Why can you never tickle yourself at all?"), ("explanation", "Your own touch feels weaker."),
+             ("example", "The brain predicts it."), ("example", "Add a delay and it tickles again."),
+             ("takeaway", "Your brain mutes what it expects. Follow for more.")]
+    images = [f"{i}.png" for i in range(5)]
+    spec = reel_from_script(_script_beats(beats), images, [])
+    assert [s.stage for s in spec.scenes] == ["curiosity", "context", "discovery", "escalation", "payoff"]
+    assert [s.narration for s in spec.scenes] == [text for _, text in beats]
+    assert [s.image for s in spec.scenes] == images
+
+
 def test_near_identical_images_are_not_reused(tmp_path):
     a, b = tmp_path / "a.png", tmp_path / "b.png"
     Image.new("RGB", (90, 160), (40, 60, 90)).save(a)

@@ -5,7 +5,7 @@ from app.agent.llm import LLMClient
 from app.agent.prompt_utils import normalize_lesson_payload, normalize_visual_prompt
 from app.agent.reference_sources import match_evergreen
 from app.config import Settings, get_settings
-from app.services.motion.arc import HOOK_MAX_WORDS, HOOK_MIN_WORDS
+from app.services.motion.arc import HOOK_MAX_WORDS, HOOK_MIN_WORDS, TARGET_WPM
 from app.schemas import (
     AudienceAssessment,
     ContentPillar,
@@ -79,9 +79,18 @@ Retention rules:
 - Captions <= 10 words each; poster_hook 5-11 words; poster_takeaway 8-20 words; diagram_steps 2-4 short uppercase labels.
 - Avoid generic motivational clichés ("believe in yourself", "never give up", "unlock your potential", "game changer"), academic jargon, and engagement bait.
 - Visual prompts: cinematic anime film stills of the Sensei demonstrating the idea through physical metaphors (10-480 characters max each).
+  Every beat becomes its own scene with its own background, so give each visual_prompt a different setting, camera angle and light that shows THAT beat's idea. Never reuse a setting.
 
-Duration pacing:
-- 20s: ~45 words, 4 beats. 30s: ~68 words, 4 beats. 45s: ~101 words, 5 beats. 60s: ~135 words, 6 beats.
+Beat structure: one beat per arc stage, in this order, never merged:
+1. hook = curiosity (5-12 words). 2. explanation = context. 3. example = discovery (the key finding).
+4. example = escalation (the most surprising experiment, twist or catch in the brief; the emotional peak).
+5. takeaway = payoff (answer the hook in concrete terms, then a short invitation to follow).
+- 20s, 30s, 45s: exactly 5 beats. 60s: 6 beats (split discovery or escalation in two).
+- Continuity: every beat after the hook repeats at least one key word from the topic or from the previous beat
+  (e.g. keep saying "tickle", not only "self-generated touch"), so a viewer never loses the thread between scenes.
+  Introduce a technical term only next to the plain word it explains.
+
+Duration pacing (150 words per minute): 20s: ~50 words. 30s: ~75 words. 45s: ~112 words. 60s: ~150 words.
 
 Return ONLY valid JSON matching the LessonPackage schema with fields:
 topic, title, concept, lesson_number, beats[{beat_type, narration, caption, visual_prompt, diagram_label, duration_seconds}],
@@ -118,7 +127,7 @@ class ScriptAgent:
                 else ""
             )
             prompt = (
-                f"Target duration: {target_duration_seconds} seconds (~{round(target_duration_seconds * 2.25)} words).\n"
+                f"Target duration: {target_duration_seconds} seconds (~{round(target_duration_seconds * TARGET_WPM / 60)} words).\n"
                 f"{audience_block}"
                 f"ResearchBrief:\n{brief.model_dump_json(exclude={'evidence_graph'}, indent=2)}{revision}"
             )

@@ -12,7 +12,7 @@ from pathlib import Path
 from PIL import Image
 
 from app.schemas import LessonPackage
-from app.services.motion.arc import HOOK_MAX_WORDS, HOOK_MIN_WORDS, STAGE_ACCENT, Stage
+from app.services.motion.arc import HOOK_MAX_WORDS, HOOK_MIN_WORDS, STAGE_ACCENT, STAGES, Stage
 from app.services.motion.spec import ReelScene, ReelSpec
 
 VOICE = "Microsoft Zira Desktop"  # Falls back to the system default voice when not installed.
@@ -104,6 +104,11 @@ class _ImagePicker:
         return path
 
 
+def _one_beat_per_stage(script: LessonPackage) -> bool:
+    """A script written as exactly one beat per arc stage, with a hook beat that already fits the hook rule."""
+    return len(script.beats) == len(STAGES) and HOOK_MIN_WORDS <= _words(script.beats[0].narration) <= HOOK_MAX_WORDS
+
+
 def reel_from_script(script: LessonPackage, scene_images: list[str], sources: list[str]) -> ReelSpec:
     beats = script.beats
     picker = _ImagePicker(scene_images)
@@ -126,6 +131,31 @@ def reel_from_script(script: LessonPackage, scene_images: list[str], sources: li
             for i, piece in enumerate(_split_narration(text))
         ]
 
+    hook_headline = script.topic if len(script.topic) <= MAX_HOOK_HEADLINE else script.concept
+    if _one_beat_per_stage(script):
+        # Beat i is stage i: every scene keeps its own narration, its own voiceover and its own illustration.
+        scenes = scenes_for(beats[0].narration, 0, "curiosity", hook_headline.upper()[:90])
+        for i, stage in enumerate(MIDDLE_STAGES, start=1):
+            scenes += scenes_for(beats[i].narration, i, stage, headline_for(i, stage))
+    else:
+        scenes = _regrouped_scenes(beats, hook_headline, scenes_for, headline_for)
+
+    # Payoff: the takeaway beat, closing on the call to action.
+    last_index = len(beats) - 1
+    scenes += scenes_for(beats[-1].narration, last_index, "payoff", headline_for(last_index, "payoff"))
+    last = scenes[-1]
+    last.kind = "cta"
+    last.subtitle = "FOLLOW"
+    if "follow" in re.findall(r"\w+", last.narration.lower()):
+        last.cues = ["follow"]
+    return ReelSpec(
+        title=script.title, topic=script.topic[:200], scenes=scenes,
+        sources=sources, hashtags=script.hashtags, voice=VOICE,
+    )
+
+
+def _regrouped_scenes(beats, hook_headline: str, scenes_for, headline_for) -> list[ReelScene]:
+    """Scripts not written one beat per stage: sentences regrouped into curiosity + three middle stages."""
     # Curiosity: the hook beat's opening sentences, kept to 5-12 words. Extra hook sentences move on to context.
     flow = [(s, i) for i, beat in enumerate(beats[:-1]) for s in _sentences(beat.narration)]
     first, first_beat = flow.pop(0)
@@ -140,7 +170,6 @@ def reel_from_script(script: LessonPackage, scene_images: list[str], sources: li
     while flow and _words(" ".join(t for t, _ in hook_parts)) < HOOK_MIN_WORDS \
             and _words(" ".join(t for t, _ in hook_parts)) + _words(flow[0][0]) <= HOOK_MAX_WORDS:
         hook_parts.append(flow.pop(0))
-    hook_headline = script.topic if len(script.topic) <= MAX_HOOK_HEADLINE else script.concept
     scenes = scenes_for(" ".join(t for t, _ in hook_parts), 0, "curiosity", hook_headline.upper()[:90])
 
     # Context -> discovery -> escalation: the middle sentences regrouped into three even, ordered scenes.
@@ -157,16 +186,5 @@ def reel_from_script(script: LessonPackage, scene_images: list[str], sources: li
     for stage, group in zip(MIDDLE_STAGES, _partition(flow, len(MIDDLE_STAGES))):
         beat_index = group[0][1]
         scenes += scenes_for(" ".join(t for t, _ in group), beat_index, stage, headline_for(beat_index, stage))
+    return scenes
 
-    # Payoff: the takeaway beat, closing on the call to action.
-    last_index = len(beats) - 1
-    scenes += scenes_for(beats[-1].narration, last_index, "payoff", headline_for(last_index, "payoff"))
-    last = scenes[-1]
-    last.kind = "cta"
-    last.subtitle = "FOLLOW"
-    if "follow" in re.findall(r"\w+", last.narration.lower()):
-        last.cues = ["follow"]
-    return ReelSpec(
-        title=script.title, topic=script.topic[:200], scenes=scenes,
-        sources=sources, hashtags=script.hashtags, voice=VOICE,
-    )
