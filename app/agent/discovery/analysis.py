@@ -80,15 +80,72 @@ def merge_works(kept: DiscoveredItem, other: DiscoveredItem, freeze_text: bool =
 
 
 def independent_groups(items: Iterable[DiscoveredItem]) -> dict[str, int]:
-    """Group works that share an author: two papers by one team are not two independent confirmations."""
+    """Group works that are not independent confirmations of each other.
+
+    - Works that share an author: two papers by one team are one team.
+    - A review and a study it may summarise (``may_summarise``): the review is not an extra team (audit F3). Which
+      studies a review includes is unknown without its full text, so the review joins one candidate's group; it never
+      joins two primaries together, which would undercount independent studies.
+    """
     items = list(items)
     group = {item.reference_id: i for i, item in enumerate(items)}
+
+    def join(a: str, b: str) -> None:
+        nonlocal group
+        old, new = group[b], group[a]
+        if old != new:
+            group = {k: new if v == old else v for k, v in group.items()}
+
     for i, a in enumerate(items):
         for b in items[i + 1:]:
-            old, new = group[b.reference_id], group[a.reference_id]
-            if old != new and share_author(a, b):
-                group = {k: new if v == old else v for k, v in group.items()}
+            if share_author(a, b):
+                join(a.reference_id, b.reference_id)
+    for review, studies in may_summarise(items).items():
+        join(studies[0], review)
     return group
+
+
+_REVIEW_TITLE = re.compile(
+    r"meta-?\s?analy|systematic(?:ally)? review|\b(?:scoping|umbrella|narrative|literature|integrative|critical) review"
+    r"|\breview of\b|:\s*an?\s+(?:\w+\s+)?review\b|\ba survey (?:of|on)\b", re.I,
+)
+_REVIEW_ABSTRACT = re.compile(r"\bwe (?:conducted|performed|carried out|present|report) an? (?:systematic review|meta-?\s?analy"
+                              r"|scoping review|umbrella review|literature review)", re.I)
+
+
+def is_review(item: DiscoveredItem) -> bool:
+    """A scholarly work that summarises other studies. Only its own title or stated design count: a primary study's
+    abstract often cites earlier reviews."""
+    return (item.is_academic and item.kind != SourceKind.REFERENCE_WORK
+            and bool(_REVIEW_TITLE.search(item.title) or _REVIEW_ABSTRACT.search(item.abstract)))
+
+
+def may_summarise(items: Iterable[DiscoveredItem]) -> dict[str, list[str]]:
+    """For each review, the primary studies in ``items`` it may include: same subject by title, published no later.
+
+    "May": without the review's reference list this is unknown, not established. Reference works are neither.
+    """
+    items = list(items)
+    primaries = [i for i in items if i.is_academic and i.kind != SourceKind.REFERENCE_WORK and not is_review(i)]
+    found: dict[str, list[str]] = {}
+    for review in (i for i in items if is_review(i)):
+        words = _topic_words(review.title) - _SCOPE_GENERIC
+        year = _year(review.published)
+        candidates = []
+        for study in primaries:
+            theirs = _topic_words(study.title) - _SCOPE_GENERIC
+            smaller = min(len(words), len(theirs))
+            study_year = _year(study.published)
+            if (smaller and len(words & theirs) >= max(1, math.ceil(smaller / 2))
+                    and (year is None or study_year is None or study_year <= year)):
+                candidates.append(study.reference_id)
+        if candidates:
+            found[review.reference_id] = candidates
+    return found
+
+
+def _year(published: str) -> int | None:
+    return int(published[:4]) if re.match(r"\d{4}", published or "") else None
 
 
 # --------------------------------------------------------------------------- source evaluation

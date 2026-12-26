@@ -175,6 +175,9 @@ class SourceRecord(BaseModel):
     relevance_judged_by: Literal["model", "wording"] = "wording"
     read_status: Literal["extracted", "unusable", "context_only", "unread"] = "unread"
     independence_group: int | None = None
+    # For a review: the read studies it may summarise (same subject, published no later). Whether it really includes
+    # them is unknown without its reference list, so it shares a team with one of them instead of adding one.
+    may_summarise: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
     # What was read. Full text is never fetched yet, so every extracted source is "abstract_only".
     # "reference_lead": the opening text of an encyclopedia or textbook page (a reference work has no abstract).

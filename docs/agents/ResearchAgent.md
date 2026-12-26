@@ -44,7 +44,7 @@ Without `SEMANTIC_SCHOLAR_API_KEY`, Semantic Scholar is suggested last and tried
 
 - `topic_answered`: at least one claim answers the topic itself.
 - `questions_covered`: each question is answered by a claim. Code or discussions may answer practical and human questions.
-- `independent_evidence`: at least 2 sources that share no author answer the topic.
+- `independent_evidence`: at least 2 independent teams answer the topic. Sources that share an author are one team. A review or meta-analysis joins the team of one read study it may summarise (same subject by title, published no later), and that study is listed in `may_summarise` on its source record. Whether the review really includes the study is unknown without its reference list, so it never counts as an extra confirmation.
 - `cross_checked`: a claim on the topic is confirmed or contradicted by an independent source.
 - `critical_view_sought`: at least one search for limits or contradicting results was answered.
 - `beyond_reference_work`: at least one source that answers the topic is not a reference work (encyclopedia or textbook page).

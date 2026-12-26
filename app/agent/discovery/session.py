@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app.agent.discovery.analysis import (
-    assess, independent_groups, is_same_work, merge_works, narrow_scope, possible_conflict,
+    assess, independent_groups, is_same_work, may_summarise, merge_works, narrow_scope, possible_conflict,
 )
 from app.agent.discovery.domains import match_domain
 from app.agent.discovery.judge import FIT_RELEVANCE, ClaimRelation, EvidenceJudge
@@ -903,6 +903,7 @@ def _evidence_records(session: DiscoverySession) -> tuple[list[SourceRecord], li
         target.setdefault(r.a, []).append(r.b)
         target.setdefault(r.b, []).append(r.a)
     groups = independent_groups(session.pool[i] for i in session.claims if i in session.pool)
+    summarised = may_summarise(session.pool[i] for i in session.claims if i in session.pool)
     labelled = session.labelled_claims()
 
     sources = []
@@ -924,7 +925,7 @@ def _evidence_records(session: DiscoverySession) -> tuple[list[SourceRecord], li
             authors=item.authors[:20], published=item.published, venue=item.venue, doi=item.doi,
             source_ids=item.source_ids, has_abstract=len(item.abstract) >= MIN_ABSTRACT_CHARS, questions=item.questions,
             assessment=session.assessments[rid], relevance_judged_by="model" if rid in session.fit else "wording",
-            read_status=read, independence_group=groups.get(rid),
+            read_status=read, independence_group=groups.get(rid), may_summarise=summarised.get(rid, []),
             limitations=list(session.claims.get(rid, {}).get("limitations", []))[:5],
             access=("metadata_only" if len(item.abstract) < MIN_ABSTRACT_CHARS
                     else "reference_lead" if item.kind == SourceKind.REFERENCE_WORK else "abstract_only"),

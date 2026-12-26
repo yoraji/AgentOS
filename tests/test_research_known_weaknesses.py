@@ -1,14 +1,14 @@
-"""Known ResearchAgent weaknesses from the Phase 1 audit (Dec 2026), pinned as deterministic tests.
+"""Weaknesses from the Phase 1 ResearchAgent audit (Dec 2026), pinned as deterministic tests. No network, no model.
 
-Each ``xfail(strict=True)`` test states the behaviour we want and fails today, for the reason given. Strict means a
-later fix makes it XPASS, which fails the suite until the marker is removed: a weakness cannot be fixed or reintroduced
-silently. The plain tests check gates that already work (unsupported claims) and the benchmark measures added for the
-weaknesses. No network, no model.
+F1 (question type from first words), F2 (Wikipedia-only definitions), F3 (review vs. original study) and F7 (acronyms)
+were first pinned as strict xfails and are fixed; these tests keep them from coming back. The rest check gates that
+already worked (unsupported claims) and the benchmark measures added for the audit. A newly found weakness goes here as
+an ``xfail(strict=True)`` test stating the wanted behaviour, so it cannot be fixed or reintroduced silently.
 """
 
 import pytest
 
-from app.agent.discovery.analysis import assess, independent_groups
+from app.agent.discovery.analysis import assess, independent_groups, is_review, may_summarise
 from app.agent.discovery.audit import audit_research
 from app.agent.discovery.benchmark import CASES, score_case
 from app.agent.discovery.models import DiscoveredItem, ResearchQuestion, SourceKind
@@ -88,21 +88,41 @@ ORIGINAL = item("doi:orig", "Caffeine and reaction time", SourceKind.PEER_REVIEW
 REVIEW = item("doi:review", "Caffeine and reaction time: a systematic review", SourceKind.PEER_REVIEWED, ["Ann Lee"])
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="F3: independence is decided by shared authors only; a review and the study "
-                                       "it may summarise count as two independent teams, with no 'unknown' state")
 def test_a_review_and_an_original_study_are_not_two_independent_confirmations():
     session = answering_session("Does caffeine improve reaction time?", [ORIGINAL, REVIEW],
                                 "Does caffeine shorten reaction time in adults?")
     assert evaluate(session).independent_sources < 2
+    assert may_summarise([ORIGINAL, REVIEW]) == {REVIEW.reference_id: [ORIGINAL.reference_id]}
 
 
-def test_independence_today_is_authors_only():
-    """Pins the current rule the xfail above wants changed, so the change is visible when it lands."""
-    groups = independent_groups([ORIGINAL, REVIEW, WIKI,
+SECOND = item("doi:orig2", "Caffeine dose and reaction time in athletes", SourceKind.PEER_REVIEWED, ["Raj Patel"])
+
+
+def test_independence_groups_authors_reviews_and_wikis():
+    groups = independent_groups([ORIGINAL, SECOND, REVIEW, WIKI,
                                  item("wiki:2", "List of large language models", SourceKind.REFERENCE_WORK,
                                       ["Wikipedia contributors"])])
-    assert groups[ORIGINAL.reference_id] != groups[REVIEW.reference_id]
-    assert groups[WIKI.reference_id] == groups["wiki:2"]  # Pages of one wiki are one team (correct today).
+    assert groups[REVIEW.reference_id] == groups[ORIGINAL.reference_id]
+    assert groups[ORIGINAL.reference_id] != groups[SECOND.reference_id]  # A review never merges two primary studies.
+    assert groups[WIKI.reference_id] == groups["wiki:2"]  # Pages of one wiki are one team.
+
+
+@pytest.mark.parametrize("other", [
+    item("doi:later", "Caffeine and reaction time", SourceKind.PEER_REVIEWED, ["Kim Ode"], published="2026"),  # newer
+    item("doi:off", "Sleep loss and memory consolidation", SourceKind.PEER_REVIEWED, ["Kim Ode"]),  # other subject
+])
+def test_a_review_stays_independent_of_studies_it_cannot_include(other):
+    assert not may_summarise([REVIEW, other])
+    assert len(set(independent_groups([REVIEW, other]).values())) == 2
+
+
+def test_a_review_alone_and_primary_abstracts_that_cite_reviews():
+    assert len(set(independent_groups([REVIEW]).values())) == 1
+    cites = item("doi:c", "Caffeine and reaction time in shift workers", SourceKind.PEER_REVIEWED, ["Lu Wen"],
+                 "Earlier systematic reviews were mixed; we found that caffeine shortened reaction time in 80 workers.")
+    assert not is_review(cites) and is_review(REVIEW)
+    assert is_review(item("doi:m", "Caffeine trials", SourceKind.PEER_REVIEWED, ["Lu Wen"],
+                          "We conducted a meta-analysis of 40 trials."))
 
 
 # --------------------------------------------------------------------------- F1: question type from first words
