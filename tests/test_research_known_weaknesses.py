@@ -96,10 +96,16 @@ def test_independence_today_is_authors_only():
     "What is the evidence that social media harms teens?",  # causal
     "What is the link between sugar and diabetes?",  # associational
 ])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="F1: answer_type reads 'What is' as a definition, so a causal or associational "
-                                       "question needs only 2 of the 5 completion criteria")
 def test_causal_and_associational_questions_are_not_definitions(question):
-    assert answer_type(question) != "definition"
+    assert answer_type(question) == "empirical"
+
+
+@pytest.mark.parametrize("question", [
+    "What is an LLM?", "What is causal inference?", "What is evidence-based medicine?", "What is harm reduction?",
+    "What is a harmful algal bloom?", "What are neural networks?", "Define machine learning",
+])
+def test_subjects_that_mention_evidence_or_harm_stay_definitions(question):
+    assert answer_type(question) == "definition"
 
 
 # --------------------------------------------------------------------------- F7: acronyms

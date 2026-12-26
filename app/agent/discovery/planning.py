@@ -63,6 +63,13 @@ _EMPIRICAL = re.compile(
     r"^\s*(?:does|do|did|is|are|can|could|will|would|should|has|have)\b|\b(?:effect of|affect|impact|improve|reduce|"
     r"increase|cause|linked to|better than|worse than)\b", re.I,
 )
+# Wording that makes a "What is ..." question about whether something is true, not about what something is. Narrow on
+# purpose: "causal inference", "evidence-based medicine" and "harm reduction" are subjects to define.
+_CLAIM_CUES = re.compile(
+    r"\bevidence\s+(?:that|for|of|on|behind)\b|\b(?:link|links|relationship|association|correlation|connection)\s+"
+    r"between\b|\blinked\s+(?:to|with)\b|\bassociated\s+with\b|\bcorrelat(?:es|ed)\s+with\b"
+    r"|\b(?:causes|caused|leads?\s+to|harms|harmed)\b|\bis\s+it\s+true\b", re.I,
+)
 _KIND_BY_PERSPECTIVE: dict[Perspective, QuestionKind] = {
     "evidence": "empirical", "critical": "limitation", "practical": "application", "human": "context",
 }
@@ -73,8 +80,11 @@ def answer_type(task: str) -> AnswerType:
     # "What are the limitations of X?" asks for an explanation of X's limits, not for what X is.
     if _DEFINITION.search(task) and re.search(
         r"^\s*what\s+(?:is|are)\s+(?:the\s+)?(?:main\s+|key\s+|biggest\s+)?(?:limit|weakness|risk|challeng|problem|"
-        r"caus|reason|differen|advantage|benefit|drawback)", task, re.I):
+        r"causes?\b|reason|differen|advantage|benefit|drawback)", task, re.I):
         return "explanation"
+    # "What is the evidence that X harms Y?" and "What is the link between X and Y?" ask whether a claim holds.
+    if _DEFINITION.search(task) and _CLAIM_CUES.search(task):
+        return "empirical"
     if _DEFINITION.search(task) and not re.search(r"\b(?:effect|impact|best|better|worse)\b", task, re.I):
         return "definition"
     if _EXPLANATION.search(task):
