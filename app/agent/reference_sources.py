@@ -270,8 +270,31 @@ def finding_strength(sentence: str) -> int:
 
 
 def _topic_words(text: str) -> set[str]:
-    """Crude stems, so 'agent' meets 'agentic' and 'explored' meets 'exploration'."""
-    return {w[:5] for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in TOPIC_STOPWORDS}
+    """Crude stems, so 'agent' meets 'agentic' and 'explored' meets 'exploration'; plus acronyms ('LLM', 'RAG')."""
+    return {w[:5] for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in TOPIC_STOPWORDS} | _acronyms(text)
+
+
+def _acronyms(text: str) -> set[str]:
+    """Acronyms a short-word filter would drop: 'LLM', 'LLMs', 'RAG', and vowel-less 'llm' or 'nlp' typed in lowercase.
+
+    Uppercase words count only when the text is not shouting, so an all-caps title does not turn into acronyms.
+    """
+    found = set()
+    letters = re.findall(r"[A-Za-z]", text)
+    if letters and sum(c.isupper() for c in letters) / len(letters) < 0.5:
+        found |= {m.lower() for m in re.findall(r"\b([A-Z]{2,5})s?\b", text)}
+    found |= {w for w in re.findall(r"\b[a-z]{2,4}\b", text) if not re.search(r"[aeiouy]", w)}
+    return found
+
+
+_INITIAL_SKIP = {"of", "the", "a", "an", "and", "for", "in", "on", "to", "with", "by", "via"}
+
+
+def _initialisms(text: str) -> set[str]:
+    """Initials of runs of 2-5 words, so 'Large Language Models' answers 'LLM' and 'Retrieval-Augmented Generation'
+    answers 'RAG'. Only for the side being searched: as wanted words these would be noise."""
+    words = [w for w in re.findall(r"[a-z]+", text.lower()) if w not in _INITIAL_SKIP]
+    return {"".join(w[0] for w in words[i:i + n]) for n in range(2, 6) for i in range(len(words) - n + 1)}
 
 
 TOPIC_STOPWORDS = (
@@ -289,7 +312,7 @@ def is_on_topic(task: str, title: str, abstract: str) -> bool:
     if evergreen:
         return any(phrase in text for phrase in evergreen["phrases"])
     wanted = _topic_words(task)
-    return not wanted or len(wanted & _topic_words(text)) / len(wanted) >= 0.5
+    return not wanted or len(wanted & (_topic_words(text) | _initialisms(text))) / len(wanted) >= 0.5
 
 
 def filter_references(task: str, refs: list[dict[str, Any]]) -> list[dict[str, Any]]:

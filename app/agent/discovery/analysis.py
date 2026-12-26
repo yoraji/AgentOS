@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from datetime import date
 
 from app.agent.discovery.models import DiscoveredItem, SourceAssessment, SourceKind
-from app.agent.reference_sources import TOPIC_STOPWORDS, _split_sentences, _topic_words, finding_strength, match_evergreen
+from app.agent.reference_sources import TOPIC_STOPWORDS, _initialisms, _split_sentences, _topic_words, finding_strength, match_evergreen
 
 # --------------------------------------------------------------------------- deduplication
 # A published version outranks a preprint of the same work.
@@ -173,7 +173,7 @@ def assess(item: DiscoveredItem, task: str, query: str, today: date | None = Non
 
 
 def _relevance(text: str, task: str, query: str) -> float:
-    have = _topic_words(text)
+    have = _topic_words(text) | _initialisms(text)
 
     def overlap(wanted: set[str]) -> float:
         return len(wanted & have) / len(wanted) if wanted else 0.0

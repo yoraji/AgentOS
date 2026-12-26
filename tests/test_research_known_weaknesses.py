@@ -17,7 +17,7 @@ from app.agent.discovery.planning import QueryPlanner, ResearchCompletionEvaluat
 from app.agent.discovery.session import DiscoverySession
 from app.agent.discovery.sources import SourceRegistry
 from app.agent.discovery.synthesis import DraftSentence, Synthesis, SynthesisSentence, check_sentence
-from app.agent.reference_sources import _topic_words
+from app.agent.reference_sources import _initialisms, _topic_words
 from tests.test_research_intelligence import claim, report, source, solid
 
 CASE = {c.key: c for c in CASES}
@@ -107,15 +107,23 @@ LLM_SURVEY = item("p:1", "A Survey of Large Language Models", SourceKind.PEER_RE
                   "We found that large language models generate fluent text across many tasks.")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="F7: _topic_words keeps words of 4+ letters, so 'LLM' and 'RAG' vanish")
 def test_acronym_topics_have_topic_words():
-    assert _topic_words("What is an LLM?")
-    assert _topic_words("How does RAG work?") - {"work"}
+    assert _topic_words("What is an LLM?") == {"llm"}
+    assert "rag" in _topic_words("How does RAG work?")
+    assert "llm" in _topic_words("how do LLMs reason") and "llm" in _topic_words("what is an llm")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="F7: the main LLM survey scores relevance 0.0 for 'What is an LLM?'")
+def test_ordinary_short_words_and_shouted_titles_are_not_acronyms():
+    assert _topic_words("What is an LLM?") & {"is", "an"} == set()
+    assert _topic_words("CAFFEINE AND REACTION TIME") == {"caffe", "react", "time"}
+    assert not _initialisms("caffeine") and "llm" not in _topic_words("A Survey of Large Language Models")
+
+
 def test_a_spelled_out_title_is_relevant_to_its_acronym():
     assert assess(LLM_SURVEY, "What is an LLM?", "LLM").relevance > 0
+    rag = item("p:2", "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks", SourceKind.PEER_REVIEWED,
+               ["C D"], "We found that retrieval-augmented generation improves factual answers on open-domain tasks.")
+    assert assess(rag, "How does RAG work?", "RAG").relevance > 0
 
 
 # --------------------------------------------------------------------------- unsupported claims (gates that work)
