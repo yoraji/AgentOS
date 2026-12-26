@@ -251,6 +251,8 @@ class InvestigationService:
             state = outcome.state if outcome else "partially_complete"
             reasons = outcome.reasons if outcome else ["Single-source research: no completion criteria were evaluated."]
             provider_error = (result.discovery or {}).get("provider_error")
+            # What actually answered the model calls (per call in discovery_report.json), not what was configured.
+            provider_usage = (result.provider_usage or {}).get("summary")
             if provider_error:
                 # Partial work is kept, and the run says plainly that the model provider stopped it.
                 reasons = [*reasons, f"provider: {provider_error.get('provider')} {provider_error.get('model')} "
@@ -260,7 +262,7 @@ class InvestigationService:
                                   iterations=result.iterations, research_state=state, state_reasons=reasons,
                                   stop_cause=outcome.stop_cause if outcome else None,
                                   audit_status=outcome.audit_status if outcome else None,
-                                  provider_error=provider_error)
+                                  provider_error=provider_error, provider_usage=provider_usage)
             self.db.transition_run(run_id, RunStatus.COMPLETED)
             self.bus.publish_sync(
                 run_id=run_id, event_type="research.final_state", agent_id="research_agent", status="completed",
@@ -270,6 +272,7 @@ class InvestigationService:
                       "audit_status": outcome.audit_status if outcome else None,
                       "open_questions": outcome.open_questions if outcome else [],
                       "provider_error": provider_error,
+                      "provider_usage": provider_usage,
                       "confidence": result.brief.confidence},
             )
             self.bus.publish_sync(run_id=run_id, event_type="run.completed", status="completed",

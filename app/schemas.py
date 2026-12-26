@@ -289,6 +289,9 @@ class ResearchResponse(BaseModel):
     evidence_metrics: EvidenceMetrics | None = None
     # Search log and completion criteria (a DiscoveryReport); None when only single-source tools ran.
     discovery: dict[str, Any] | None = None
+    # Which provider actually answered each model call of this run: {"summary": {...}, "calls": [...]}
+    # (see app.agent.llm.ProviderLedger). None in responses made before provider recording existed.
+    provider_usage: dict[str, Any] | None = None
 
 
 class ClaimCheck(BaseModel):

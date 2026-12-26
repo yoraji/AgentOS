@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -14,7 +15,7 @@ from app.agent.discovery.models import DiscoveryReport
 from app.agent.discovery.outcome import ResearchController, question_outcomes
 from app.agent.discovery.synthesis import synthesize
 from app.agent.evidence_graph import EvidenceGraph, evidence_confidence
-from app.agent.llm import LLMFailureError, ProviderError
+from app.agent.llm import LLMFailureError, ProviderError, record_provider_calls
 from app.agent.react import ReActEngine, ReActState, ToolRegistry
 from app.agent.react.engine import CancelCheck, ReActEventCallback
 from app.agent.react.state import ReActDecision
@@ -31,6 +32,8 @@ from app.agent.reference_sources import (
 )
 from app.config import Settings, get_settings
 from app.schemas import ResearchBrief, ResearchSource, ResearchResponse, VerifiedClaim
+
+logger = logging.getLogger(__name__)
 
 ARXIV_API = "https://export.arxiv.org/api/query"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -853,6 +856,36 @@ class ResearchAgent:
         on_event: ReActEventCallback | None = None,
         cancel_check: CancelCheck | None = None,
         objectives: str | None = None,
+    ) -> ResearchResponse:
+        """Run the investigation and record which provider actually answered each model call.
+
+        Recording only observes: the research itself is ``_run``, unchanged. The usage is attached to the response
+        and the discovery report, and sent as a ``research.provider_usage`` event, also when the run fails.
+        """
+        with record_provider_calls() as ledger:
+            try:
+                response = await self._run(task, max_iterations, on_event=on_event, cancel_check=cancel_check,
+                                           objectives=objectives)
+            finally:
+                usage = ledger.report()
+                if on_event is not None:
+                    try:
+                        on_event("research.provider_usage", {"agent_name": "ResearchAgent", **usage})
+                    except Exception:  # noqa: BLE001 - a broken listener must not hide the run's result or error
+                        logger.exception("Research event listener failed for research.provider_usage")
+        update: dict[str, Any] = {"provider_usage": usage}
+        if response.discovery is not None:
+            update["discovery"] = {**response.discovery, "provider_usage": usage}
+        return response.model_copy(update=update)
+
+    async def _run(
+        self,
+        task: str,
+        max_iterations: int,
+        *,
+        on_event: ReActEventCallback | None,
+        cancel_check: CancelCheck | None,
+        objectives: str | None,
     ) -> ResearchResponse:
         self.engine.max_iterations = max_iterations
         self.policy.max_iterations = max_iterations

@@ -6,6 +6,7 @@ The real ContentScout runs with its offline policy and patched discovery; nothin
 import asyncio
 import threading
 import time
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -67,6 +68,21 @@ def wait(client, run_id, until=("completed", "failed", "cancelled")):
     raise AssertionError(f"still {body['status']}")
 
 
+def events_through(client, run_id, terminal="run.completed"):
+    """The run's events once its terminal event is stored.
+
+    The service writes the final status first and publishes the terminal events right after, so the UI, which refetches
+    the run when it sees ``run.completed``, always reads the final status. A reader that saw the status can therefore
+    poll briefly before the last events are stored (seen under full-suite load, 23 Dec 2026).
+    """
+    deadline = time.monotonic() + 10
+    while True:
+        events = client.get(f"/api/v1/runs/{run_id}/events?limit=500", headers=AUTH).json()
+        if any(e["event_type"] == terminal for e in events) or time.monotonic() > deadline:
+            return events
+        time.sleep(0.02)
+
+
 def test_a_scout_runs_in_the_background_and_streams_its_steps(scouting):
     client, _, output = scouting
     resp = client.post("/api/v1/scouts", headers=AUTH)
@@ -80,9 +96,12 @@ def test_a_scout_runs_in_the_background_and_streams_its_steps(scouting):
     assert [p["based_on"] for p in result["picks"]] == [c.topic for c in CANDIDATES]
     assert result["picks"][0]["source_urls"] == [WIKI.url] and result["picks"][0]["evidence_depth"] == 42
     assert [c["candidate_id"] for c in result["candidates"]] == ["T1", "T2"]
-    events = client.get(f"/api/v1/runs/{run_id}/events?limit=500", headers=AUTH).json()
+    events = events_through(client, run_id)
     types = [e["event_type"] for e in events]
     assert types[0] == "run.created" and types[-1] == "run.completed"
+    # Status before event: when run.completed is stored, the run already reads completed.
+    completed_at = client.get(f"/api/v1/runs/{run_id}", headers=AUTH).json()["completed_at"]
+    assert datetime.fromisoformat(events[-1]["timestamp"]) >= datetime.fromisoformat(completed_at)
     assert "tool.execution_started" in types and types.count("scout.angle_accepted") == 2
     accepted = next(e for e in events if e["event_type"] == "scout.angle_accepted")
     assert accepted["data"]["angle"] == "Signs of AI writing" and accepted["data"]["proposal_id"] == "P1"

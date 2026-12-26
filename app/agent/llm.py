@@ -21,7 +21,9 @@ import re
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Literal, TypeVar
 
 import httpx
@@ -279,6 +281,90 @@ class ProviderHealth:
 PROVIDER_HEALTH = ProviderHealth()
 
 
+class ProviderLedger:
+    """Which provider actually answered each ``complete_json`` call while a ledger is open.
+
+    Observation only: recording never changes which provider is tried, how often, or what is raised. A ledger is
+    opened with ``record_provider_calls()`` and is shared by every ``LLMClient`` (and every asyncio task started)
+    inside that block, so one investigation's judge, engine and synthesis calls all land in one place.
+
+    Each call is one entry with every provider request it made (one per provider tried, in order):
+    ``requested_provider`` is the configured main provider, ``answered_by`` the one that returned the answer.
+    """
+
+    def __init__(self, parent: "ProviderLedger | None" = None) -> None:
+        self._lock = threading.Lock()
+        self.calls: list[dict[str, Any]] = []
+        self.parent = parent  # An enclosing ledger (e.g. a benchmark around an investigation) sees the calls too.
+
+    def add(self, call: dict[str, Any]) -> None:
+        with self._lock:
+            # Own copies: a record in this ledger never shares a mutable list with the enclosing ledger's record.
+            self.calls.append({**call, "requests": [dict(r) for r in call["requests"]], "call": len(self.calls) + 1})
+        if self.parent is not None:
+            self.parent.add(call)
+
+    def summary(self) -> dict[str, Any]:
+        """Totals from what happened, never from configuration. A request is one provider tried for one call."""
+        with self._lock:
+            calls = list(self.calls)
+        by_provider: dict[str, dict[str, Any]] = {}
+        for call in calls:
+            for req in call["requests"]:
+                row = by_provider.setdefault(req["provider"], {
+                    "requests": 0, "succeeded": 0, "failed": 0, "http_attempts": 0, "latency_ms": 0.0,
+                    "error_categories": {}})
+                row["requests"] += 1
+                row["succeeded" if req["ok"] else "failed"] += 1
+                row["http_attempts"] += req["attempts"]
+                row["latency_ms"] = round(row["latency_ms"] + req["latency_ms"], 1)
+                if req["error_category"]:
+                    cats = row["error_categories"]
+                    cats[req["error_category"]] = cats.get(req["error_category"], 0) + 1
+        return {
+            "logical_calls": len(calls),
+            "total_requests": sum(len(c["requests"]) for c in calls),
+            "succeeded_calls": sum(c["ok"] for c in calls),
+            "failed_calls": sum(not c["ok"] for c in calls),
+            "failovers": sum(len(c["requests"]) - 1 for c in calls),
+            "calls_answered_after_failover": sum(c["ok"] and c["failover"] for c in calls),
+            "total_latency_ms": round(sum(r["latency_ms"] for c in calls for r in c["requests"]), 1),
+            "answered_by": {p: n for p in by_provider
+                            if (n := sum(c["answered_by"] == p for c in calls))},
+            "by_provider": by_provider,
+        }
+
+    def report(self) -> dict[str, Any]:
+        with self._lock:
+            calls = [{**c, "requests": [dict(r) for r in c["requests"]]} for c in self.calls]
+        return {"summary": self.summary(), "calls": calls}
+
+
+_LEDGER: ContextVar[ProviderLedger | None] = ContextVar("llm_provider_ledger", default=None)
+# HTTP attempts made by the provider request now running in this task (retries included); None when nobody counts.
+_ATTEMPTS: ContextVar[list[int] | None] = ContextVar("llm_provider_attempts", default=None)
+
+
+@contextmanager
+def record_provider_calls(ledger: ProviderLedger | None = None) -> Iterator[ProviderLedger]:
+    """Record every model call made inside the block (see ``ProviderLedger``).
+
+    A nested block gets its own ledger, and its calls are recorded in the enclosing ledger as well.
+    """
+    ledger = ledger or ProviderLedger(parent=_LEDGER.get())
+    token = _LEDGER.set(ledger)
+    try:
+        yield ledger
+    finally:
+        _LEDGER.reset(token)
+
+
+def _count_attempt() -> None:
+    counter = _ATTEMPTS.get()
+    if counter is not None:
+        counter[0] += 1
+
+
 class LLMClient:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -340,17 +426,66 @@ class LLMClient:
         if not chain:
             raise RuntimeError("No LLM provider configured (set ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY)")
         failures: list[ProviderError] = []
+        ledger = _LEDGER.get()
+        requests: list[dict[str, Any]] = []
+
+        def record(answered_by: str | None, error: BaseException | None) -> None:
+            if ledger is None:
+                return
+            last = requests[-1] if requests else {}
+            ledger.add({
+                "schema": getattr(schema, "__name__", str(schema)),
+                "requested_provider": (self.settings.llm_provider_chain or [None])[0],
+                "answered_by": answered_by,
+                "model": self.settings.model_for(answered_by) if answered_by else last.get("model"),
+                "ok": error is None,
+                "failover": len(requests) > 1,
+                "attempts": sum(r["attempts"] for r in requests),
+                "latency_ms": round(sum(r["latency_ms"] for r in requests), 1),
+                "error_category": None if error is None else last.get("error_category"),
+                "requests": requests,
+            })
+
         for index, provider in enumerate(chain):
+            attempts = [0]
+            attempts_token = _ATTEMPTS.set(attempts)
+            started = time.monotonic()
+
+            def note(error: BaseException | None) -> None:
+                if isinstance(error, ProviderError):
+                    category, status, tried = error.category, error.status, attempts[0] or error.attempts
+                elif error is None:
+                    category, status, tried = None, None, attempts[0] or 1
+                else:  # Not a provider failure (e.g. the answer failed schema validation twice): never failed over.
+                    category = "cancelled" if isinstance(error, asyncio.CancelledError) else (
+                        "invalid_output" if isinstance(error, ValueError) else type(error).__name__)
+                    status, tried = None, attempts[0] or 1
+                requests.append({
+                    "provider": provider, "model": self.settings.model_for(provider), "ok": error is None,
+                    "attempts": tried, "latency_ms": round((time.monotonic() - started) * 1000, 1),
+                    "error_category": category, "status": status,
+                })
+
             try:
                 result = await self._complete_with(provider, schema, system_prompt, user_prompt, temperature, max_tokens,
                                                    preprocess)
             except ProviderError as exc:
+                note(exc)
                 PROVIDER_HEALTH.failed(provider, exc, self.settings.llm_provider_cooldown_seconds)
                 failures.append(exc)
                 if not exc.failover or index == len(chain) - 1:
+                    record(None, exc)
                     raise _exhausted(failures) from exc
                 logger.warning("LLM provider %s unavailable (%s); trying %s", provider, exc.category, chain[index + 1])
                 continue
+            except BaseException as exc:
+                note(exc)
+                record(None, exc)
+                raise
+            finally:
+                _ATTEMPTS.reset(attempts_token)
+            note(None)
+            record(provider, None)
             PROVIDER_HEALTH.ok(provider)
             self.last_provider, self.last_model = provider, self.settings.model_for(provider)
             return result
@@ -406,6 +541,7 @@ class LLMClient:
         del temperature
         import anthropic
 
+        _count_attempt()  # One per request: the SDK's own retries are not visible here.
         client = self._anthropic_client()
         system = (
             f"{system_prompt}\n\nRespond with a single valid JSON object only - "
@@ -523,6 +659,7 @@ class LLMClient:
         for attempt in range(retries + 1):
             delay: float | None = min(backoff_base * 2**attempt, 8.0)
             last = attempt == retries
+            _count_attempt()
             try:
                 response = await client.post(url, json=payload, headers=headers)
             except httpx.TimeoutException as exc:

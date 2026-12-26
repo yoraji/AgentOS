@@ -258,6 +258,9 @@ class DiscoveryReport(BaseModel):
     # The provider failed only while the summary was being worded, after every judgement had been made. The research
     # verdict stands; the direct answer quotes the verified claims instead of model wording.
     synthesis_error: dict | None = None
+    # Which provider actually answered each model call of the run, and the totals (see app.agent.llm.ProviderLedger).
+    # None in reports saved before provider recording existed.
+    provider_usage: dict | None = None
     # Added after the run by ResearchAgent: the synthesis, the independent audit and the controller's decision.
     synthesis: dict | None = None
     audit: dict | None = None
