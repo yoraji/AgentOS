@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import logging
 import math
 import random
 import re
@@ -16,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from app.config import Settings, get_settings
 from app.schemas import VisualBrief
 
+logger = logging.getLogger(__name__)
 
 @dataclass
 class BasePlateResult:
@@ -41,16 +43,18 @@ class CinematicImageService:
         if provider in ("auto", "openai") and self.settings.openai_api_key:
             try:
                 return await self._generate_openai(brief, work_dir)
-            except Exception:
+            except Exception as exc:
                 if provider == "openai":
                     raise
+                logger.warning("OpenAI image failed, trying the next provider: %s", exc)
 
         if provider in ("auto", "pollinations"):
             try:
                 return await self._generate_pollinations(brief, work_dir, seed)
-            except Exception:
+            except Exception as exc:
                 if provider == "pollinations":
                     raise
+                logger.warning("Pollinations image failed, using the procedural drawing: %r", exc)
 
         return self._generate_procedural(brief, work_dir, seed)
 
@@ -109,18 +113,19 @@ class CinematicImageService:
         )
         deadline = time.monotonic() + self.settings.image_total_budget_seconds
         last_error: Exception | None = None
-        waited_for_limit = False
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             succeeded = False
-            for attempt in range(4):
+            for attempt in range(6):
                 remaining = deadline - time.monotonic()
                 if remaining <= 8.0:
                     break
                 try:
                     response = await client.get(url, headers=headers)
-                    if response.status_code in (402, 429, 500, 502, 503, 504):
-                        if response.status_code in (402, 429) and waited_for_limit:
-                            response.raise_for_status()
+                    if response.status_code == 402:  # payment required: waiting will not help
+                        response.raise_for_status()
+                    if response.status_code in (429, 500, 502, 503, 504):
+                        # Anonymous Pollinations allows one request per IP at a time: a 429 clears once the
+                        # previous request finishes, so keep waiting while the time budget allows.
                         last_error = httpx.HTTPStatusError(
                             f"Transient image provider status {response.status_code}",
                             request=response.request,
@@ -128,8 +133,6 @@ class CinematicImageService:
                         )
                         hinted = self._parse_retry_after(response)
                         wait_s = hinted + 1.0 if hinted > 0 else 5.0 * (attempt + 1)
-                        if response.status_code in (402, 429):
-                            waited_for_limit = True
                         if time.monotonic() + wait_s + 12.0 < deadline:
                             await asyncio.sleep(wait_s)
                             continue
