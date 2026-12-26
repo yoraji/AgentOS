@@ -10,6 +10,10 @@ os.environ["GROQ_API_KEY"] = ""
 os.environ["OPENROUTER_API_KEY"] = ""
 os.environ["MISTRAL_API_KEY"] = ""
 os.environ["LLM_FALLBACK_PROVIDERS"] = ""
+# Paid image and voice services stay off as well: a real OpenAI or ElevenLabs key in .env must not be billed by a test.
+# Tests that exercise them pass openai_api_key=... explicitly and mock the HTTP calls.
+os.environ["OPENAI_API_KEY"] = ""
+os.environ["ELEVENLABS_API_KEY"] = ""
 # Topic discovery: no Wikipedia or OpenAlex probes from a test, and the three-pillar mix unless a test asks.
 os.environ["DISCOVERY_LIVE_SIGNALS"] = "false"
 os.environ["CONTENT_FOCUS"] = "all"

@@ -187,6 +187,20 @@ def test_windows_voice_is_used_and_falls_back(tmp_path):
     assert silent.provider == "offline_ambient"
 
 
+def test_openai_voice_without_credits_falls_back_to_windows_voice(tmp_path):
+    import httpx
+
+    service = TTSService(Settings(openai_api_key="k", elevenlabs_api_key=None, windows_tts_voice="Zira"))
+    request = httpx.Request("POST", "https://api.openai.com/v1/audio/speech")
+    no_credits = httpx.HTTPStatusError("429", request=request, response=httpx.Response(429, request=request))
+    windows = AsyncMock(return_value="windows result")
+    with patch.object(TTSService, "_synthesize_openai", AsyncMock(side_effect=no_credits)), \
+            patch.object(speech, "available", return_value=True), \
+            patch.object(TTSService, "_synthesize_windows", lambda self, *a: windows.return_value):
+        result = asyncio.run(service.synthesize_storyboard(_storyboard(), tmp_path))
+    assert result == "windows result"
+
+
 @pytest.mark.parametrize(("flags", "status", "makes_video"), [
     ({"approved": True}, "pending_human_approval", True),
     ({"approved": False, "draft": True}, "draft_needs_review", True),

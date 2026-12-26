@@ -45,10 +45,17 @@ class TTSService:
         reuse: dict[int, Path] | None = None,
     ) -> TTSResult:
         work_dir.mkdir(parents=True, exist_ok=True)
+        remote = []
         if self.settings.elevenlabs_api_key and self.settings.elevenlabs_voice_id:
-            return await self._synthesize_elevenlabs(storyboard, work_dir, reuse)
+            remote.append(("ElevenLabs", self._synthesize_elevenlabs))
         if self.settings.openai_api_key:
-            return await self._synthesize_openai(storyboard, work_dir, reuse)
+            remote.append(("OpenAI", self._synthesize_openai))
+        for name, synthesize in remote:
+            try:
+                return await synthesize(storyboard, work_dir, reuse)
+            except httpx.HTTPError as exc:
+                # e.g. 429 insufficient_quota: an account with no credits must not stop the whole run.
+                logger.warning("%s voice failed, trying the next voice: %s", name, exc)
         if self.settings.windows_tts_voice and await asyncio.to_thread(speech.available):
             try:
                 return await asyncio.to_thread(self._synthesize_windows, storyboard, work_dir, reuse)
