@@ -47,8 +47,11 @@ Without `SEMANTIC_SCHOLAR_API_KEY`, Semantic Scholar is suggested last and tried
 - `independent_evidence`: at least 2 sources that share no author answer the topic.
 - `cross_checked`: a claim on the topic is confirmed or contradicted by an independent source.
 - `critical_view_sought`: at least one search for limits or contradicting results was answered.
+- `beyond_reference_work`: at least one source that answers the topic is not a reference work (encyclopedia or textbook page).
 
-`complete` means all hold. `saturated` means one fails, but two rounds in a row brought almost nothing new, the budget is spent, or no source is answering. Otherwise the status is `continue`. The number of documents is never a criterion.
+Not every answer type needs every criterion (`REQUIRED_CRITERIA` in `planning.py`). A definition needs `topic_answered`, `questions_covered` and `beyond_reference_work`: no second team, but never an encyclopedia page alone. An explanation adds `independent_evidence` and `critical_view_sought`. Empirical and open questions need all six. Two reference works never suffice even when they come from different wikis.
+
+`complete` means all required criteria hold. `saturated` means one fails, but two rounds in a row brought almost nothing new, the budget is spent, or no source is answering. Otherwise the status is `continue`. The number of documents is never a criterion.
 
 ## Evaluation
 

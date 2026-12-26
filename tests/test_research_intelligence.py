@@ -26,7 +26,7 @@ from app.agent.evidence_graph import evidence_confidence
 from app.agent.reference_sources import extract_reference_claims, is_statement
 
 ALL = {"topic_answered": True, "questions_covered": True, "independent_evidence": True, "cross_checked": True,
-       "critical_view_sought": True}
+       "critical_view_sought": True, "beyond_reference_work": True}
 
 
 def source(rid, group, *, method="experiment or benchmark", quality=0.7, read="extracted", secondary=False):

@@ -23,6 +23,7 @@ _MISSING_EVIDENCE = {
     "independent_evidence": "a second, independent team whose findings answer the question",
     "cross_checked": "a finding on the question confirmed or contradicted by a second team",
     "critical_view_sought": "a completed search for limitations or contradicting results",
+    "beyond_reference_work": "a scholarly source, not only an encyclopedia or textbook page, that answers the question",
 }
 
 

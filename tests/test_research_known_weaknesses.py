@@ -53,11 +53,25 @@ WIKI = item("wiki:en.wikipedia.org:1", "Large language model", SourceKind.REFERE
             "A large language model (LLM) is a machine learning model trained on a vast amount of text.")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="F2: a definition needs only topic_answered and questions_covered, so one "
-                                       "encyclopedia page completes it; the audit only warns")
 def test_a_definition_is_not_complete_on_wikipedia_alone():
     session = answering_session("What is an LLM?", [WIKI], "What is a large language model and how is it defined?")
-    assert evaluate(session).status != "complete"
+    report = evaluate(session)
+    assert report.status != "complete"
+    assert not report.criteria["beyond_reference_work"] and "beyond_reference_work" in report.required_criteria
+    assert any("only reference works" in g for g in report.gaps)
+
+
+def test_a_definition_is_complete_with_wikipedia_and_a_scholarly_source():
+    session = answering_session("What is an LLM?", [WIKI, LLM_SURVEY], "What is a large language model and how is it defined?")
+    report = evaluate(session)
+    assert report.criteria["beyond_reference_work"] and report.status == "complete"
+
+
+def test_the_audit_names_the_missing_scholarly_source():
+    r = report(task_type="definition", claims=[claim("w#1", [0, 1])], sources=[source("w", 0)])
+    r.completion.criteria["beyond_reference_work"] = False
+    audit = audit_research(r, Synthesis(written_by="model"), question_outcomes(r), confidence=0.5)
+    assert any("scholarly source" in m for m in audit.missing_evidence)
 
 
 def test_the_benchmark_measures_reference_work_only_answers():

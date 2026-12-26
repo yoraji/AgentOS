@@ -16,6 +16,7 @@ from app.agent.discovery.models import (
     ResearchPlan,
     ResearchQuestion,
     SearchSpec,
+    SourceKind,
 )
 from app.agent.discovery.sources import SourceRegistry
 from app.agent.reference_sources import TOPIC_STOPWORDS, match_evergreen
@@ -48,12 +49,15 @@ _CRITICAL_WORDS = re.compile(r"limit|critic|contradict|replicat|against", re.I)
 
 
 # ---------------------------------------------------------------------------- the research plan
-ALL_CRITERIA = ("topic_answered", "questions_covered", "independent_evidence", "cross_checked", "critical_view_sought")
-# How much evidence a complete answer needs depends on what is asked. A definition can rest on one authoritative
-# source; whether something is true needs independent teams that confirm it and a search for counter-evidence.
+ALL_CRITERIA = ("topic_answered", "questions_covered", "independent_evidence", "cross_checked", "critical_view_sought",
+                "beyond_reference_work")
+# How much evidence a complete answer needs depends on what is asked. A definition needs no second team, but it needs
+# a scholarly source beside any encyclopedia page (audit F2: one Wikipedia page completed "What is an LLM?"); whether
+# something is true needs independent teams that confirm it and a search for counter-evidence.
 REQUIRED_CRITERIA: dict[AnswerType, tuple[str, ...]] = {
-    "definition": ("topic_answered", "questions_covered"),
-    "explanation": ("topic_answered", "questions_covered", "independent_evidence", "critical_view_sought"),
+    "definition": ("topic_answered", "questions_covered", "beyond_reference_work"),
+    "explanation": ("topic_answered", "questions_covered", "independent_evidence", "critical_view_sought",
+                    "beyond_reference_work"),
     "empirical": ALL_CRITERIA,
     "open": ALL_CRITERIA,
 }
@@ -449,8 +453,12 @@ class ResearchCompletionEvaluator:
             "independent_evidence": independent >= self.MIN_INDEPENDENT_SOURCES,
             "cross_checked": bool(session.cross_source_relations(on_topic=True)),
             "critical_view_sought": any(r.perspective == "critical" and r.ran for r in session.records),
+            "beyond_reference_work": any(i.kind != SourceKind.REFERENCE_WORK for i in on_topic),
         }
         gaps = [] if on_topic else ["no extracted claim answers the topic itself"]
+        if on_topic and not criteria["beyond_reference_work"] and "beyond_reference_work" in required:
+            gaps.append("only reference works (encyclopedia or textbook pages) answer the topic; "
+                        "need a scholarly source that states it too")
         gaps += [f"Q{n} unanswered: {session.questions[n - 1].text}" for n in open_questions]
         if not criteria["independent_evidence"] and "independent_evidence" in required:
             gaps.append(f"only {independent} independent source(s) answer the topic; need {self.MIN_INDEPENDENT_SOURCES}")
@@ -464,7 +472,9 @@ class ResearchCompletionEvaluator:
         critical = [n for n, q in enumerate(session.questions, 1) if q.perspective == "critical"]
         if not criteria["critical_view_sought"]:
             wanted += [n for n in critical if n not in wanted]
-        if not (criteria["independent_evidence"] and criteria["cross_checked"]) and 1 not in wanted and session.questions:
+        needs_question_one = not (criteria["independent_evidence"] and criteria["cross_checked"]) or (
+            "beyond_reference_work" in required and not criteria["beyond_reference_work"])
+        if needs_question_one and 1 not in wanted and session.questions:
             wanted.append(1)
 
         unread = session.unread_candidates()
